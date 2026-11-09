@@ -20,7 +20,7 @@ async def test_agent_end_to_end(tmp_path: Path, monkeypatch):
 
     sent: list[dict] = []
 
-    async def fake_send(http_, token, *, chat_id: int, text: str) -> None:
+    async def fake_send(http_, token, *, chat_id: int, text: str, parse_mode: str | None = None) -> None:
         sent.append({"token": token, "chat_id": chat_id, "text": text})
 
     # The agent module's default sender is captured at AgentModule construction

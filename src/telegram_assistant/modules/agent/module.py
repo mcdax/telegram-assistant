@@ -45,6 +45,7 @@ from telegram_assistant.modules.drafting.openai_drafter import (
 from telegram_assistant.modules.settings_menu.ui import MENU_BUTTON_TEXTS
 
 from . import bot_sender as _bot_sender
+from .telegram_markup import markdown_to_telegram_html
 
 SendText = Callable[..., Awaitable[int]]  # returns message_id
 
@@ -61,6 +62,27 @@ _CLARIFY_SYSTEM_SUFFIX = (
     "of asking again. Ask another CLARIFY question only when a missing "
     "detail is strictly required to perform the action."
 )
+
+
+def _split_protocol(output: str) -> tuple[str, str]:
+    """Return ``(prefix, body)`` for the first line that starts with
+    ``CLARIFY:`` or ``ANSWER:``. Some models write a progress sentence
+    before the prefix; that preamble is dropped. Output without any
+    prefix counts as an answer. Lines inside code fences are skipped so an
+    example ``CLARIFY:`` line is not mistaken for the protocol."""
+    lines = output.strip().split("\n")
+    in_fence = False
+    for i, line in enumerate(lines):
+        stripped = line.lstrip()
+        if not in_fence:
+            for prefix in (_CLARIFY_PREFIX, _ANSWER_PREFIX):
+                if stripped.startswith(prefix):
+                    body = "\n".join([stripped[len(prefix):], *lines[i + 1:]])
+                    return prefix, body.strip()
+        # An odd number of fences on a line opens or closes a block.
+        if stripped.count("```") % 2:
+            in_fence = not in_fence
+    return _ANSWER_PREFIX, output.strip()
 
 
 def _is_clarification_answer(text: str) -> bool:
@@ -296,14 +318,15 @@ class AgentModule:
             instruction=instruction,
         )
 
-        while output.startswith(_CLARIFY_PREFIX):
+        prefix, body = _split_protocol(output)
+        while prefix == _CLARIFY_PREFIX:
             session.rounds += 1
             if session.rounds > self._max_clarify_rounds:
                 await self._post("⚠️ Max clarification rounds reached — please rephrase.")
                 self._cancel_active_session()
                 return
 
-            question = output[len(_CLARIFY_PREFIX):].strip()
+            question = body
             msg_id = await self._post(f"❓ {question}")
             session.clarify_msg_id = msg_id
             session.future = asyncio.get_event_loop().create_future()
@@ -348,14 +371,9 @@ class AgentModule:
                 )
                 await self._post(f"❌ agent: {exc}")
                 return
+            prefix, body = _split_protocol(output)
 
-        # Final answer
-        answer = (
-            output[len(_ANSWER_PREFIX):].strip()
-            if output.startswith(_ANSWER_PREFIX)
-            else output
-        )
-        await self._post(answer)
+        await self._post(body, markdown=True)
         self._cancel_active_session()
 
     def _cancel_active_session(self) -> None:
@@ -373,8 +391,11 @@ class AgentModule:
         parts.append("Now respond with ANSWER: or CLARIFY:")
         return "\n".join(parts)
 
-    async def _post(self, text: str) -> int | None:
-        """Post a message to the bot chat. Returns message_id or None."""
+    async def _post(self, text: str, *, markdown: bool = False) -> int | None:
+        """Post a message to the bot chat. Returns message_id or None.
+
+        With ``markdown=True`` the LLM's Markdown is sent as Telegram HTML;
+        if Telegram rejects that, the raw text is sent instead."""
         assert self._ctx is not None
         if self.send_disabled:
             self._ctx.log.info(
@@ -383,6 +404,26 @@ class AgentModule:
             )
             return None
         assert self._bot_token is not None
+        if markdown:
+            try:
+                return await self._send_text(
+                    self._ctx.http,
+                    self._bot_token,
+                    chat_id=self._target_chat_id,
+                    text=markdown_to_telegram_html(text),
+                    parse_mode="HTML",
+                )
+            except aiohttp.ClientResponseError as exc:
+                # Only a 400 means Telegram refused the markup. Other errors
+                # may have delivered the message, so a retry could duplicate it.
+                if exc.status != 400:
+                    self._ctx.log.warning("/agent bot send failed: HTTP %s", exc.status)
+                    return None
+                # Status only: the aiohttp error message contains the bot token.
+                self._ctx.log.warning("/agent HTML rejected (HTTP 400), sending plain text")
+            except Exception as exc:  # noqa: BLE001 — report, never crash the bot
+                self._ctx.log.warning("/agent bot send failed: %s", type(exc).__name__)
+                return None
         try:
             return await self._send_text(
                 self._ctx.http,
@@ -391,7 +432,8 @@ class AgentModule:
                 text=text,
             )
         except Exception as exc:
-            self._ctx.log.warning("/agent bot send failed: %s", exc)
+            # Type only: the aiohttp error message contains the bot token.
+            self._ctx.log.warning("/agent bot send failed: %s", type(exc).__name__)
             return None
 
     async def _invoke_llm(

@@ -232,7 +232,7 @@ async def test_run_clears_draft_calls_llm_and_sends_to_bot(
     monkeypatch.setenv("AGENT_BOT_TOKEN", "tok-xyz")
     sent: list[dict] = []
 
-    async def fake_send(http, token, *, chat_id: int, text: str) -> None:
+    async def fake_send(http, token, *, chat_id: int, text: str, parse_mode: str | None = None) -> None:
         sent.append({"token": token, "chat_id": chat_id, "text": text})
 
     mod = AgentModule(send_text=fake_send)
@@ -266,7 +266,7 @@ async def test_run_send_disabled_runs_llm_and_logs_but_skips_bot(
     monkeypatch.delenv("AGENT_BOT_TOKEN", raising=False)
     sent: list[dict] = []
 
-    async def fake_send(http, token, *, chat_id: int, text: str) -> None:
+    async def fake_send(http, token, *, chat_id: int, text: str, parse_mode: str | None = None) -> None:
         sent.append({"chat_id": chat_id, "text": text})
 
     mod = AgentModule(send_text=fake_send)
@@ -293,7 +293,7 @@ async def test_run_empty_instruction_clears_draft_and_skips_llm(
     monkeypatch.setenv("AGENT_BOT_TOKEN", "tok")
     sent: list[dict] = []
 
-    async def fake_send(http, token, *, chat_id: int, text: str) -> None:
+    async def fake_send(http, token, *, chat_id: int, text: str, parse_mode: str | None = None) -> None:
         sent.append({"chat_id": chat_id, "text": text})
 
     mod = AgentModule(send_text=fake_send)
@@ -316,7 +316,7 @@ async def test_run_llm_exception_posts_error_to_bot(tmp_path: Path, monkeypatch)
     monkeypatch.setenv("AGENT_BOT_TOKEN", "tok")
     sent: list[dict] = []
 
-    async def fake_send(http, token, *, chat_id: int, text: str) -> None:
+    async def fake_send(http, token, *, chat_id: int, text: str, parse_mode: str | None = None) -> None:
         sent.append({"chat_id": chat_id, "text": text})
 
     class BoomLLM:
@@ -357,7 +357,7 @@ async def test_run_cancelled_mid_llm_does_not_post_error(
     started = asyncio.Event()
     proceed = asyncio.Event()
 
-    async def fake_send(http, token, *, chat_id: int, text: str) -> None:
+    async def fake_send(http, token, *, chat_id: int, text: str, parse_mode: str | None = None) -> None:
         sent.append({"chat_id": chat_id, "text": text})
 
     class BlockingThenFastLLM:
@@ -428,7 +428,7 @@ async def test_init_uses_openai_drafter_when_block_configured(
     drafter = _CapturingDrafter()
     sent: list[dict] = []
 
-    async def fake_send(http, token, *, chat_id: int, text: str) -> None:
+    async def fake_send(http, token, *, chat_id: int, text: str, parse_mode: str | None = None) -> None:
         sent.append({"chat_id": chat_id, "text": text})
 
     mod = AgentModule(send_text=fake_send)

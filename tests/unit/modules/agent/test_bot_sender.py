@@ -68,3 +68,16 @@ async def test_send_photo_error_does_not_leak_token(tmp_path):
             with pytest.raises(RuntimeError, match="wrong file") as err:
                 await send_photo(http, "123:abc", chat_id=42, photo=img)
     assert "123:abc" not in str(err.value)
+
+
+async def test_send_text_passes_parse_mode():
+    with aioresponses() as m:
+        m.post(
+            "https://api.telegram.org/bot123:abc/sendMessage",
+            payload={"ok": True, "result": {"message_id": 1}},
+        )
+        async with aiohttp.ClientSession() as http:
+            await send_text(http, "123:abc", chat_id=42, text="<b>hi</b>", parse_mode="HTML")
+
+        [call] = [c for k, calls in m.requests.items() for c in calls if k[0] == "POST"]
+        assert call.kwargs["json"] == {"chat_id": 42, "text": "<b>hi</b>", "parse_mode": "HTML"}

@@ -50,7 +50,7 @@ def _make_app(
 
     _msg_id_counter = [100]
 
-    async def fake_send(http_, token, *, chat_id: int, text: str) -> int:
+    async def fake_send(http_, token, *, chat_id: int, text: str, parse_mode: str | None = None) -> int:
         _msg_id_counter[0] += 1
         mid = _msg_id_counter[0]
         sent.append({"token": token, "chat_id": chat_id, "text": text, "message_id": mid})
