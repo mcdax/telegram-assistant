@@ -90,7 +90,7 @@ async def test_button_toggle_drives_autofix_in_supergroup(setup):
     await app.start(_modules_cfg())
 
     # Before: auto_fix off → plain draft untouched.
-    await app.inject_draft_update(DraftUpdate(chat_id=GROUP, text="helo"))
+    await app.inject_draft_update(DraftUpdate(chat_id=GROUP, text="helo how ar you"))
     await app.drain()
     assert GROUP not in tg.drafts
 
@@ -107,7 +107,7 @@ async def test_button_toggle_drives_autofix_in_supergroup(setup):
     assert data["correcting"]["auto_fix"][str(GROUP)] is True
 
     # After: the module sees it immediately.
-    await app.inject_draft_update(DraftUpdate(chat_id=GROUP, text="helo"))
+    await app.inject_draft_update(DraftUpdate(chat_id=GROUP, text="helo how ar you"))
     await app.drain()
     assert tg.drafts[GROUP] == "FIXED"
 

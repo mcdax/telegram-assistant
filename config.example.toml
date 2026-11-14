@@ -135,6 +135,11 @@ system_prompt = "Rewrite the given text correcting grammar, spelling, and punctu
 # 0 disables context entirely.
 context_last_n = 5
 
+# Short replies ("okay", "nein", "bin gleich da") are left alone by the
+# automatic corrections (pre- and post-send): texts with at most this many
+# words are never corrected. /fix always corrects. 0 corrects everything.
+skip_max_words = 3
+
 [modules.correcting.markers]
 fix = "/fix"
 

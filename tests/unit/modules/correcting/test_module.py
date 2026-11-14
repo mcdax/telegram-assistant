@@ -423,16 +423,16 @@ async def test_auto_fix_sent_excludes_own_message(tmp_path: Path):
     ctx.state.set(_AUTO_FIX_SENT_BUCKET, "1", True)
     tg.seed_history(1, [
         make_message(chat_id=1, sender="Alice", text="how are you", message_id=20),
-        make_message(chat_id=1, sender="Me", text="i'm god", message_id=21, outgoing=True),
+        make_message(chat_id=1, sender="Me", text="i'm god thank you", message_id=21, outgoing=True),
     ])
-    sent = make_message(chat_id=1, sender="Me", text="i'm god", message_id=21, outgoing=True)
+    sent = make_message(chat_id=1, sender="Me", text="i'm god thank you", message_id=21, outgoing=True)
     await mod.on_outgoing_message(OutgoingMessage(sent))
     assert rec.calls, "LLM was not called"
     payload = rec.calls[0]
     assert "Alice: how are you" in payload
     # the message being corrected must not appear in the context block
-    assert payload.count("Me: i'm god") == 0
-    assert payload.rstrip().endswith("i'm god")
+    assert payload.count("Me: i'm god thank you") == 0
+    assert payload.rstrip().endswith("i'm god thank you")
     await ctx.http.close()
 
 
@@ -444,11 +444,11 @@ async def test_auto_fix_pre_send_includes_context(tmp_path: Path):
     # Enable pre-send autofix after init (matches ordering of the sent test above).
     ctx.state.set(_AUTO_FIX_BUCKET, "1", True)
     tg.seed_history(1, [make_message(chat_id=1, sender="Bob", text="the Kö is busy")])
-    await mod.on_plain_draft_update(DraftUpdate(chat_id=1, text="see you their"))
+    await mod.on_plain_draft_update(DraftUpdate(chat_id=1, text="see you their tomorow"))
     assert rec.calls, "LLM was not called"
     payload = rec.calls[0]
     assert "Bob: the Kö is busy" in payload
-    assert payload.rstrip().endswith("see you their")
+    assert payload.rstrip().endswith("see you their tomorow")
     assert tg.drafts[1] == "CORRECTED"
     await ctx.http.close()
 
@@ -483,4 +483,56 @@ async def test_fix_in_sent_includes_context_excludes_own_message(tmp_path: Path)
     # An edit to the sent message should have been recorded.
     assert tg.edits, "no edit was recorded"
     assert tg.edits[-1].text == "CORRECTED"
+    await ctx.http.close()
+
+
+async def test_outgoing_short_message_not_corrected(tmp_path: Path):
+    # "okay"/"nein" etc. must not get an LLM-added full stop via an edit.
+    mod = CorrectingModule()
+    ctx, tg, state = await _ctx(tmp_path)
+    state.for_module("correcting").set("auto_fix_sent", "9", True)
+    llm = RecordingLLM("Okay.")
+    ctx = ModuleContext(
+        tg=ctx.tg, llm=llm, http=ctx.http,
+        config=ctx.config, state=ctx.state, log=ctx.log,
+    )
+    await mod.init(ctx)
+    for text in ("okay", "nope", "bin gleich da"):
+        await mod.on_outgoing_message(_outgoing(9, text))
+    assert tg.edits == []
+    assert llm.calls == []
+    await ctx.http.close()
+
+
+async def test_plain_draft_short_text_not_corrected(tmp_path: Path):
+    mod = CorrectingModule()
+    ctx, tg, state = await _ctx(tmp_path)
+    state.for_module("correcting").set("auto_fix", "7", True)
+    await mod.init(ctx)
+    await mod.on_plain_draft_update(DraftUpdate(chat_id=7, text="nein"))
+    assert tg.drafts == {}
+    await ctx.http.close()
+
+
+async def test_skip_max_words_read_from_config(tmp_path: Path):
+    mod = CorrectingModule()
+    ctx, tg, state = await _ctx(tmp_path)
+    state.for_module("correcting").set("auto_fix_sent", "9", True)
+    ctx.config["skip_max_words"] = 0
+    await mod.init(ctx)
+    await mod.on_outgoing_message(_outgoing(9, "okay"))
+    assert [e.text for e in tg.edits] == ["CORRECTED"]
+    await ctx.http.close()
+
+
+async def test_fix_marker_corrects_short_text(tmp_path: Path):
+    # Explicit /fix ignores the short-message limit.
+    mod = CorrectingModule()
+    ctx, tg, _ = await _ctx(tmp_path)
+    await mod.init(ctx)
+    match = MarkerMatch(module="correcting", marker=_marker(mod, "fix"), remainder="okay")
+    await mod.on_draft_update(DraftUpdate(chat_id=5, text="/fix okay"), match)
+    assert tg.drafts[5] == "CORRECTED"
+    await mod.on_outgoing_message(_outgoing(9, "/fix okay"))
+    assert [e.text for e in tg.edits] == ["CORRECTED"]
     await ctx.http.close()

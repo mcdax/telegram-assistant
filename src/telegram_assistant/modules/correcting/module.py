@@ -9,6 +9,10 @@ Owns:
 Per-chat behaviours, toggled via the settings menu (``toggles()``):
   auto_fix      — pre-send autofix (rewrites every draft)
   auto_fix_sent — post-send autofix (edits every sent message)
+
+Both automatic behaviours leave short replies ("okay", "nein") untouched:
+texts with at most ``skip_max_words`` words are never sent to the LLM.
+/fix ignores this limit — an explicit request always corrects.
 """
 from __future__ import annotations
 
@@ -26,6 +30,12 @@ _AUTO_FIX_BUCKET = "auto_fix"
 _AUTO_FIX_SENT_BUCKET = "auto_fix_sent"
 
 DEFAULT_CONTEXT_LAST_N = 5
+DEFAULT_SKIP_MAX_WORDS = 3
+
+
+def _is_short(text: str, max_words: int) -> bool:
+    """True when ``text`` has at most ``max_words`` whitespace-separated words."""
+    return len(text.split()) <= max_words
 
 
 def _render_message(m: Message) -> str:
@@ -64,10 +74,12 @@ class CorrectingModule:
         self._ctx: ModuleContext | None = None
         self._markers: list[Marker] = []
         self._context_last_n: int = DEFAULT_CONTEXT_LAST_N
+        self._skip_max_words: int = DEFAULT_SKIP_MAX_WORDS
 
     async def init(self, ctx: ModuleContext) -> None:
         self._ctx = ctx
         self._context_last_n = int(ctx.config.get("context_last_n", DEFAULT_CONTEXT_LAST_N))
+        self._skip_max_words = int(ctx.config.get("skip_max_words", DEFAULT_SKIP_MAX_WORDS))
         user_markers = ctx.config.get("markers", {})
 
         def trigger(key: str) -> str:
@@ -120,6 +132,9 @@ class CorrectingModule:
         text = event.text.strip()
         if not text:
             return
+        if _is_short(text, self._skip_max_words):
+            self._ctx.log.debug("auto_fix: short draft chat=%s — skipping", event.chat_id)
+            return
         self._ctx.log.debug("auto_fix rewriting draft chat=%s input_len=%d", event.chat_id, len(text))
         corrected = await self._correct(event.chat_id, text)
         if corrected is None:
@@ -149,6 +164,12 @@ class CorrectingModule:
             return
         text = msg.text.strip()
         if not text:
+            return
+        if _is_short(text, self._skip_max_words):
+            self._ctx.log.debug(
+                "auto_fix_sent: short message chat=%s id=%s — skipping",
+                msg.chat_id, msg.message_id,
+            )
             return
         self._ctx.log.debug(
             "auto_fix_sent rewriting chat=%s id=%s input_len=%d",
