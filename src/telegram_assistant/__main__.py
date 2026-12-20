@@ -65,7 +65,10 @@ async def _run(args: argparse.Namespace) -> None:
     )
     llm = LLMFactory(model=cfg.llm.model, timeout_s=cfg.llm.timeout_s)
 
-    app = App(tg=tg, llm=llm, http=http, state_path=args.state)
+    app = App(
+        tg=tg, llm=llm, http=http, state_path=args.state,
+        image_descriptions=cfg.image_descriptions,
+    )
     app_holder["app"] = app
 
     async def watch_config() -> None:

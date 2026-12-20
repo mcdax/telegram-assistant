@@ -45,7 +45,11 @@ def build_user_prompt(enrichment: str, history: Sequence[Message], instruction: 
     parts.append("Conversation so far (most recent last):")
     for m in history:
         who = "me" if m.outgoing else person_by_sender[m.sender]
-        parts.append(f"[{who} {m.timestamp.isoformat()}] {m.text}")
+        line = f"[{who} {m.timestamp.isoformat()}] {m.text}"
+        if m.attachment is not None and m.attachment.type != "weblink":
+            # e.g. "[attachment: Foto: …]" — third-party content like the text.
+            line = f"{line.rstrip()} [attachment: {m.attachment.description}]"
+        parts.append(line)
     if instruction.strip():
         parts.append(f"\nExtra instruction:\n{instruction.strip()}\n")
     parts.append("\nDraft a reply.")

@@ -10,6 +10,9 @@ Routing:
 - Bot API callback_query (inline buttons in the agent bot chat) → polled
   only by settings_menu, which offers each query to every module's
   on_bot_callback first (e.g. meme's preview buttons).
+
+Also owns the shared ImageDescriber (image_descriptions.py), handed to
+modules through AppServices.image_describer().
 """
 from __future__ import annotations
 
@@ -22,6 +25,7 @@ import aiohttp
 
 from .event_bus import EventBus
 from .events import DraftUpdate, IncomingMessage, MessageEdited, OutgoingMessage
+from .image_descriptions import ImageDescriber
 from .llm import LLMFactory
 from .loop_protection import LoopProtection
 from .markers import MarkerRegistry
@@ -42,6 +46,7 @@ class App:
         llm: LLMFactory,
         http: aiohttp.ClientSession,
         state_path: Path,
+        image_descriptions: dict[str, Any] | None = None,
     ) -> None:
         self._tg = tg
         self._llm = llm
@@ -52,9 +57,19 @@ class App:
         self._loop_protect = LoopProtection()
         self._modules: list[Module] = []
         self._modules_cfg: dict[str, dict[str, Any]] = {}
+        # Raw [image_descriptions] config. None (the default, used by tests)
+        # keeps the service off; __main__ passes the table ({} = defaults).
+        self._image_cfg = image_descriptions
+        self._state_dir = state_path.parent
+        self._image_describer: ImageDescriber | None = None
 
     async def start(self, modules_cfg: dict[str, dict[str, Any]]) -> None:
         self._modules_cfg = modules_cfg
+        if self._image_cfg is not None and self._image_describer is None:
+            # Uses the unwrapped client: it only downloads media.
+            self._image_describer = ImageDescriber.create(
+                self._image_cfg, tg=self._tg, http=self._http, data_dir=self._state_dir,
+            )
         services = _Services(self)
 
         def make_ctx(module_name: str, config: dict[str, Any]) -> ModuleContext:
@@ -88,6 +103,9 @@ class App:
     async def stop(self) -> None:
         for m in self._modules:
             await m.shutdown()
+        if self._image_describer is not None:
+            await self._image_describer.close()
+            self._image_describer = None
 
     async def inject_incoming(self, event: IncomingMessage) -> None:
         msg = event.message
@@ -197,6 +215,9 @@ class _Services:
 
     def bot_message_handlers(self) -> list[BotMessageHandler]:
         return [m.on_bot_message for m in self._app._modules if hasattr(m, "on_bot_message")]
+
+    def image_describer(self) -> ImageDescriber | None:
+        return self._app._image_describer
 
 
 class _LoopProtectingClient:

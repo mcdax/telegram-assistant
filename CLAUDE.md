@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A modular Telegram **userbot** (runs under a real user account via Telethon/MTProto, *not* the Bot API). The user types one-shot "markers" (`/draft`, `/fix`, `/agent`, `/meme`, `/youtube`) into a chat's **input field** — the bot observes the synced draft, runs a feature, and writes the result back into the same draft (or edits a sent message). Per-chat automatic features (auto-draft, auto-fix, auto-fix-sent, auto-media) have **no** in-chat markers; they are toggled only via the `settings_menu` (`/settings` in the agent bot chat). The user always reviews before sending. LLM calls (via `pydantic-ai`) are the only outbound data flow — plus media downloads (`media_reply`) and memegen.link render requests (`meme`).
+A modular Telegram **userbot** (runs under a real user account via Telethon/MTProto, *not* the Bot API). The user types one-shot "markers" (`/draft`, `/fix`, `/agent`, `/meme`, `/youtube`) into a chat's **input field** — the bot observes the synced draft, runs a feature, and writes the result back into the same draft (or edits a sent message). Per-chat automatic features (auto-draft, auto-fix, auto-fix-sent, auto-media) have **no** in-chat markers; they are toggled only via the `settings_menu` (`/settings` in the agent bot chat). The user always reviews before sending. LLM calls (via `pydantic-ai`) are the only outbound data flow — plus media downloads (`media_reply`), memegen.link render requests (`meme`) and native Gemini calls (`youtube_summary`, image descriptions).
 
 The central trick: markers are detected from Telegram's `UpdateDraftMessage` (text typed but *not* sent). If the user presses Send fast, no draft syncs and the marker is treated as a normal outgoing message and ignored.
 
@@ -42,6 +42,7 @@ A small framework **core** dispatches Telegram events to pluggable **modules**. 
 - `config.py` — parses `config.toml` into frozen dataclasses. Env vars (`TELEGRAM_API_ID/HASH/SESSION`, `LLM_MODEL`) **override** file values. Placeholders like `api_id = 0` / `"YOUR_API_HASH"` are rejected as unset.
 - `state.py` — `state.toml`, the **runtime** source of truth for per-chat toggles. Namespaced per module (`state.for_module(name)` → `ModuleState.get/set(bucket, key, default)`). The app is the sole writer; writes are atomic (temp + `os.replace`).
 - `llm.py` — `LLMFactory` thin wrapper over `pydantic-ai` `Agent` with a timeout.
+- `image_descriptions.py` — shared `ImageDescriber` (owned by `App`, reached via `ctx.services.image_describer()`; modules call the helpers `describe_history(ctx, history)` / `prewarm(ctx, messages)`, which are no-ops when the service is off). Describes images in fetched history through the native Gemini API and puts the text into `Attachment.description` (`Foto: …`), so every history format shows it. Config is the top-level `[image_descriptions]` table (not a module); active by default when the key env var is set, but `App(image_descriptions=None)` — the test default — keeps it off. Cache: SQLite next to `state.toml`, keyed by `Attachment.media_id` (`photo:<id>` / `doc:<id>`, else `msg:<chat>:<id>`); in-flight tasks are shared and owned by the service, so a cancelled/timed-out caller never cancels them. Must never raise or exceed `timeout_s`; failures keep the `photo` placeholder and are only negatively cached in memory for 60 s. Descriptions are untrusted data. Used by `drafting` (plus prewarm on incoming when auto-draft is on), `meme`, `agent`.
 - `telethon_client.py` — the only place that touches Telethon; adapts Telethon events ↔ our `events.py` dataclasses. `telegram_client.py` is the `Protocol` it satisfies.
 
 ### Config vs. state
@@ -74,7 +75,7 @@ Two files, different writers (see README's config reference table):
 
 ## Testing patterns
 
-- `tests/fakes/` — `FakeTelegramClient` (in-memory drafts/sent/edits/history) and fake LLMs (`fake_llm`, `RecordingLLM`, `ScriptedLLM` for multi-call flows); use these instead of mocking Telethon. `make_message(...)` builds `Message` fixtures.
+- `tests/fakes/` — `FakeTelegramClient` (in-memory drafts/sent/edits/history; `media`/`downloads` for `download_media`, `make_photo_message` for describable photos) and fake LLMs (`fake_llm`, `RecordingLLM`, `ScriptedLLM` for multi-call flows); use these instead of mocking Telethon. `make_message(...)` builds `Message` fixtures.
 - `tests/unit/` mirrors the source tree; `tests/integration/` drives flows end-to-end through `App` (e.g. `test_agent_flow.py`, `test_cross_module.py`).
 
 ## Git

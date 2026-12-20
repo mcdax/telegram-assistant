@@ -35,6 +35,8 @@ class Config:
     telegram: TelegramConfig
     llm: LLMConfig
     modules: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Raw [image_descriptions] table; validated by ImageDescriptionConfig.
+    image_descriptions: dict[str, Any] = field(default_factory=dict)
 
 
 def load_config(path: Path) -> Config:
@@ -95,6 +97,10 @@ def _parse(data: dict[str, Any]) -> Config:
     if not isinstance(modules, dict):
         raise ConfigError("[modules] must be a table")
 
+    image_descriptions = data.get("image_descriptions", {})
+    if not isinstance(image_descriptions, dict):
+        raise ConfigError("[image_descriptions] must be a table")
+
     return Config(
         telegram=TelegramConfig(
             api_id=api_id,
@@ -106,4 +112,5 @@ def _parse(data: dict[str, Any]) -> Config:
             timeout_s=int(l["timeout_s"]),
         ),
         modules=dict(modules),
+        image_descriptions=dict(image_descriptions),
     )

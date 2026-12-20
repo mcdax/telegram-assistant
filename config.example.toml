@@ -42,6 +42,47 @@ model = "anthropic:claude-sonnet-4-6"
 timeout_s = 30
 
 
+# ---------- Image descriptions (shared by drafting, meme, agent) ----------
+# Text LLMs only see the word "photo" for pictures in the chat history. With
+# this block active, photos (and small image files) in the history that
+# /draft, auto-draft, /meme or /agent fetch anyway are downloaded, described
+# by Google's native Gemini API in 1-2 German sentences (including visible
+# text) and shown to the LLM as attachment description "Foto: …". Captions
+# stay as they are.
+#
+# PRIVACY: the image bytes are sent to Google (Gemini API). Only pictures
+# inside the history window of a feature you triggered (or of a chat with
+# auto-draft on) are sent; nothing else from the chat goes along. Set
+# enabled = false to keep every image local.
+#
+# ACTIVE BY DEFAULT when the API key env var is set — also if this block is
+# missing. Without the key the feature is silently off.
+#
+# Each image is described once: results are cached in a small SQLite file
+# next to state.toml (image bytes are never stored). Failures, timeouts or a
+# missing key fall back to the plain "photo" placeholder; drafting never
+# fails because of this.
+[image_descriptions]
+enabled = true
+api_key_env = "GEMINI_API_KEY"
+model = "gemini-helium"
+
+# Longest a draft/meme/agent run waits for descriptions (seconds, all images
+# together). Slower ones finish in the background and are cached for next time.
+timeout_s = 15
+
+# At most this many not-yet-cached images are described per run (newest
+# first); cached descriptions are always shown. Parallel Gemini requests.
+max_images = 6
+concurrency = 3
+
+# Cache file (relative paths resolve next to state.toml), entry lifetime and
+# size limit. Oldest entries are dropped first.
+# cache_path = "image_descriptions.sqlite"
+cache_ttl_days = 30
+cache_max_entries = 5000
+
+
 # ---------- Module: drafting ----------
 # Drafts replies in your voice using the chat history and an LLM. Owns the
 # /draft marker and auto-drafting ("Antwortvorschläge"), which you toggle

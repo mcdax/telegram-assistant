@@ -35,6 +35,7 @@ from typing import Any, Awaitable, Callable
 import aiohttp
 
 from telegram_assistant.events import DraftUpdate, OutgoingMessage
+from telegram_assistant.image_descriptions import describe_history
 from telegram_assistant.markers import Marker, MarkerMatch, MatchKind
 from telegram_assistant.module import ModuleContext
 from telegram_assistant.modules.drafting.openai_drafter import (
@@ -296,6 +297,7 @@ class AgentModule:
         self._cancel_active_session()
 
         history = await self._ctx.tg.fetch_history(chat_id, self._last_n)
+        history = await describe_history(self._ctx, history)
 
         # First LLM call
         try:

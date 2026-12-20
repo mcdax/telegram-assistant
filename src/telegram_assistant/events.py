@@ -16,6 +16,12 @@ class Attachment:
     type: str           # "photo" | "video" | "voice" | "audio" | "sticker" | "document" | "weblink" | ...
     description: str    # human-readable summary, e.g. "photo", "voice 12s", "document: invoice.pdf"
     url: str | None     # public URL if available (t.me link, embedded weblink target); else None
+    # Stable Telegram file identity ("photo:<id>" / "doc:<id>"), used as the
+    # image-description cache key. Never sent to an LLM.
+    media_id: str | None = None
+    # True for still images the image-description service may download and
+    # describe (photos, small image documents).
+    image: bool = False
 
 
 @dataclass(frozen=True)

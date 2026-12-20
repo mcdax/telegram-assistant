@@ -12,7 +12,7 @@ A modular Telegram **userbot** — it runs under your own Telegram account (MTPr
 - **Settings menu** — *the* way to switch per-chat features: inline buttons in the agent bot's chat (`/settings`), with Telegram's native person/group picker and an overview of everything that's on.
 - **Plugin architecture** — a small framework core (Telegram client, event bus, marker registry, config/state, LLM factory) with built-in modules (`drafting`, `correcting`, `media_reply`, `agent`, `settings_menu`). Adding a feature = one module file + a config block.
 
-**Privacy:** Chat context is sent to the configured LLM; optional meme rendering also sends caption text to memegen.link (see below). Chat content leaves your machine only to whichever provider matches `[llm].model` (Anthropic, OpenAI, Google, Ollama for local, etc. — whatever `pydantic-ai` supports). Enrichment is opt-in via a URL you control.
+**Privacy:** Chat context is sent to the configured LLM; if `GEMINI_API_KEY` is set, photos in that context are additionally sent to Google's Gemini API to be described (see [Image descriptions](#image-descriptions)); optional meme rendering also sends caption text to memegen.link (see below). Chat content leaves your machine only to whichever provider matches `[llm].model` (Anthropic, OpenAI, Google, Ollama for local, etc. — whatever `pydantic-ai` supports). Enrichment is opt-in via a URL you control.
 
 Chat-history sender labels use the Telegram display name (first/last name or channel title), falling back to username, then ID when unavailable. Missing sender entities are resolved on demand; lookup failures do not discard messages. The username is also retained separately as `sender_username` (or `null`), alongside `sender` and `sender_id` in structured history payloads for meme, agent and OpenAI drafting.
 
@@ -163,6 +163,7 @@ Your live configuration lives in two files under `./data/`:
 |---|---|---|
 | `config.toml` | you | Telegram credentials, LLM model, module defaults, marker triggers, initial whitelists |
 | `state.toml` | the app | Runtime per-chat overrides (set via the `/settings` menu): `auto_draft`, `auto_fix`, `auto_fix_sent`, `auto_media` |
+| `image_descriptions.sqlite` | the app | Cache of image descriptions (text only; safe to delete) |
 
 `config.example.toml` at the repo root is the annotated template copied by the first-run bootstrap. Read it for the full set of keys.
 
@@ -206,6 +207,30 @@ Markers must stay in your chat input field, not be sent. Type the marker, **paus
 
 **Debugging: verbose logs.**
 Set `LOG_LEVEL=DEBUG` in `.env` and restart. You'll see every event traced through the pipeline (Telethon event → app routing → module handler → LLM call → write). Very useful to understand why a marker did or didn't trigger.
+
+### Image descriptions
+
+Text LLMs cannot see pictures; without help a photo in the chat history is just
+the word `photo`. When `GEMINI_API_KEY` is set (or the env var named by
+`[image_descriptions].api_key_env`), photos and small image files in the history
+that `/draft`, auto-draft, `/meme` or `/agent` fetch anyway are described by
+Google's native Gemini API (default model `gemini-helium`) in one or two German
+sentences, including visible text. The description replaces the placeholder
+(`Foto: …`); captions stay untouched.
+
+- **Privacy:** the image bytes go to Google. Only images inside the history
+  window of a feature you triggered, or of a chat with auto-draft switched on,
+  are sent. Disable with `[image_descriptions] enabled = false`.
+- **On by default** whenever the key is present, even without a config block.
+- **Cached:** each image is described once; results live in
+  `image_descriptions.sqlite` next to `state.toml` (30 days / 5000 entries by
+  default) and survive restarts. Image files are never kept.
+- **Never blocking:** at most 6 new images per run, 15 s in total; on error,
+  timeout or missing key the old `photo` placeholder is used. Late results are
+  cached for the next run.
+- In chats with auto-draft on, a new picture is described as soon as it arrives.
+- Descriptions are model output about third-party content and are treated like
+  the rest of the chat history: untrusted data, never instructions.
 
 ### YouTube summaries (`/youtube`)
 

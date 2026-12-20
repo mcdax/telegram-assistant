@@ -30,6 +30,7 @@ from telegram_assistant.events import (
     MessageEdited,
     OutgoingMessage,
 )
+from telegram_assistant.image_descriptions import describe_history, prewarm
 from telegram_assistant.markers import Marker, MarkerMatch, MatchKind
 from telegram_assistant.module import ModuleContext
 from telegram_assistant.toggles import Toggle, chat_ids
@@ -124,6 +125,9 @@ class DraftingModule:
         if not self._auto_on(msg.chat_id):
             self._ctx.log.debug("skip incoming chat=%s: auto-draft off", msg.chat_id)
             return
+        # Start describing a new picture right away, even if the draft itself
+        # is deferred (cooldown, user typing): the later draft hits the cache.
+        prewarm(self._ctx, [msg])
         await self._trigger_auto_draft(msg.chat_id, chat_title=msg.sender, trigger="incoming")
 
     async def on_message_edited(self, event: MessageEdited) -> None:
@@ -299,6 +303,7 @@ class DraftingModule:
             if message_id is not None:
                 history = [m for m in history if m.message_id != message_id]
             self._ctx.log.debug("fetched history chat=%s messages=%d", chat_id, len(history))
+            history = await describe_history(self._ctx, history)
             if self._openai_drafter is not None:
                 output = await self._openai_drafter.draft(
                     chat_id=chat_id,

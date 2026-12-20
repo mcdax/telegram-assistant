@@ -211,6 +211,10 @@ async def _sender_identity(source) -> tuple[str, str | None]:
     return name or str(username or source.sender_id or "unknown"), username
 
 
+_IMAGE_DOCUMENT_MIMES = frozenset({"image/jpeg", "image/png", "image/webp", "image/heic"})
+_MAX_IMAGE_DOCUMENT_BYTES = 8 * 1024 * 1024  # keep in step with image_descriptions.MAX_IMAGE_BYTES
+
+
 def _describe_media(message) -> tuple[str, Attachment | None]:
     """Classify a Telethon Message's media as (message_type, Attachment | None).
 
@@ -226,7 +230,13 @@ def _describe_media(message) -> tuple[str, Attachment | None]:
     media_type = type(media).__name__
 
     if media_type == "MessageMediaPhoto":
-        return "photo", Attachment(type="photo", description="photo", url=None)
+        photo_id = getattr(getattr(media, "photo", None), "id", None)
+        return "photo", Attachment(
+            type="photo", description="photo", url=None,
+            media_id=f"photo:{photo_id}" if photo_id else None,
+            # No photo object = expired/self-destructed: nothing to download.
+            image=photo_id is not None,
+        )
 
     if media_type == "MessageMediaDocument":
         doc = getattr(media, "document", None)
@@ -256,7 +266,21 @@ def _describe_media(message) -> tuple[str, Attachment | None]:
             (getattr(a, "file_name", None) for a in attrs if hasattr(a, "file_name")),
             None,
         ) or "file"
-        return "document", Attachment("document", f"document: {filename}", None)
+        doc_id = getattr(doc, "id", None)
+        mime = getattr(doc, "mime_type", None) or ""
+        size = int(getattr(doc, "size", 0) or 0)
+        # Pictures sent "as file". Size is checked here so a large file is
+        # never downloaded just to be rejected.
+        is_image = (
+            doc_id is not None
+            and mime in _IMAGE_DOCUMENT_MIMES
+            and 0 < size <= _MAX_IMAGE_DOCUMENT_BYTES
+        )
+        return "document", Attachment(
+            "document", f"document: {filename}", None,
+            media_id=f"doc:{doc_id}" if doc_id else None,
+            image=is_image,
+        )
 
     if media_type == "MessageMediaWebPage":
         page = getattr(media, "webpage", None)

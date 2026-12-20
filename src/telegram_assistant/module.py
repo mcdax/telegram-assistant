@@ -10,6 +10,7 @@ if TYPE_CHECKING:
     import aiohttp
 
     from .events import DraftUpdate, IncomingMessage, MessageEdited, OutgoingMessage
+    from .image_descriptions import ImageDescriber
     from .llm import LLMFactory
     from .markers import Marker, MarkerMatch
     from .state import ModuleState
@@ -28,6 +29,9 @@ class AppServices(Protocol):
     def module_config(self, name: str) -> dict[str, Any]: ...
     def bot_callback_handlers(self) -> list["BotCallbackHandler"]: ...
     def bot_message_handlers(self) -> list["BotMessageHandler"]: ...
+    # None when image descriptions are off; modules go through the helpers in
+    # image_descriptions.py (describe_history / prewarm), which handle that.
+    def image_describer(self) -> "ImageDescriber | None": ...
 
 
 # Receives a Bot API ``callback_query`` dict (already owner-checked by the

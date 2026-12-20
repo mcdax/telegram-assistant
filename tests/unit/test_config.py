@@ -285,3 +285,38 @@ def test_telegram_missing_everywhere_raises(write_toml):
     )
     with pytest.raises(ConfigError, match="TELEGRAM_"):
         load_config(path)
+
+
+_BASE = """
+[telegram]
+api_id = 123
+api_hash = "abc"
+session = "s"
+
+[llm]
+model = "test:model"
+timeout_s = 42
+"""
+
+
+def test_image_descriptions_block_optional_and_preserved(write_toml):
+    assert load_config(write_toml(_BASE)).image_descriptions == {}
+    cfg = load_config(write_toml(_BASE + '\n[image_descriptions]\nenabled = false\nmodel = "m"\n'))
+    assert cfg.image_descriptions == {"enabled": False, "model": "m"}
+
+
+def test_image_descriptions_must_be_table(write_toml):
+    with pytest.raises(ConfigError, match="image_descriptions"):
+        load_config(write_toml("image_descriptions = 1\n" + _BASE))
+
+
+def test_example_config_image_descriptions_match_defaults():
+    """config.example.toml documents the real defaults."""
+    import tomllib
+    from pathlib import Path
+
+    from telegram_assistant.image_descriptions import ImageDescriptionConfig
+
+    example = Path(__file__).parents[2] / "config.example.toml"
+    raw = tomllib.loads(example.read_text(encoding="utf-8"))["image_descriptions"]
+    assert ImageDescriptionConfig.from_dict(raw) == ImageDescriptionConfig()

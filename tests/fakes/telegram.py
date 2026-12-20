@@ -30,6 +30,11 @@ class FakeTelegramClient:
     edits: list[EditedMessage] = field(default_factory=list)
     history: dict[int, list[Message]] = field(default_factory=dict)
     names: dict[int, str] = field(default_factory=dict)
+    # Bytes served by download_media, keyed by message_id (default: fake bytes).
+    media: dict[int, bytes] = field(default_factory=dict)
+    downloads: list[tuple[int, int]] = field(default_factory=list)  # (chat_id, message_id)
+    download_dirs: list[Path] = field(default_factory=list)
+    download_error: Exception | None = None
 
     async def send_message(
         self,
@@ -50,8 +55,12 @@ class FakeTelegramClient:
         return list(self.history.get(chat_id, []))[-n:]
 
     async def download_media(self, message_id: int, chat_id: int, dest_dir: Path) -> Path:
+        self.downloads.append((chat_id, message_id))
+        self.download_dirs.append(dest_dir)
+        if self.download_error is not None:
+            raise self.download_error
         p = dest_dir / f"msg-{message_id}.bin"
-        p.write_bytes(b"fake-media")
+        p.write_bytes(self.media.get(message_id, b"fake-media"))
         return p
 
     async def get_chat_name(self, chat_id: int) -> str | None:
@@ -65,6 +74,30 @@ class FakeTelegramClient:
 
     def seed_history(self, chat_id: int, messages: list[Message]) -> None:
         self.history[chat_id] = list(messages)
+
+
+JPEG_BYTES = b"\xff\xd8\xff\xe0" + b"fake-jpeg-payload"
+
+
+def make_photo_message(
+    chat_id: int,
+    sender: str,
+    message_id: int,
+    *,
+    text: str = "",
+    media_id: str | None = None,
+    outgoing: bool = False,
+) -> Message:
+    """A photo message as telethon_client builds it (describable image)."""
+    return make_message(
+        chat_id, sender, text, message_id=message_id, outgoing=outgoing,
+        message_type="photo",
+        attachment=Attachment(
+            type="photo", description="photo", url=None,
+            media_id=media_id if media_id is not None else f"photo:{message_id}",
+            image=True,
+        ),
+    )
 
 
 def make_message(

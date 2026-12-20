@@ -78,3 +78,18 @@ async def test_pipeline_calls_llm_with_composed_prompt():
         instruction="I",
     )
     assert out == "DRAFT"
+
+
+def test_attachment_description_is_shown_but_weblinks_are_not():
+    from telegram_assistant.events import Attachment
+    from tests.fakes.telegram import make_message
+
+    history = [
+        make_message(1, "alice", "schau", attachment=Attachment("photo", "Foto: Ein Hund.", None)),
+        make_message(1, "alice", "", attachment=Attachment("voice", "voice 3s", None)),
+        make_message(1, "alice", "https://x.y", attachment=Attachment("weblink", "link: X", "https://x.y")),
+    ]
+    prompt = build_user_prompt("", history, "")
+    assert "] schau [attachment: Foto: Ein Hund.]" in prompt
+    assert "+00:00] [attachment: voice 3s]" in prompt
+    assert "link: X" not in prompt

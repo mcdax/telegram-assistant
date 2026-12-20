@@ -45,6 +45,7 @@ from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
 
 from telegram_assistant.events import DraftUpdate, Message
+from telegram_assistant.image_descriptions import describe_history
 from telegram_assistant.llm import LLMFactory
 from telegram_assistant.markers import Marker, MarkerMatch, MatchKind
 from telegram_assistant.module import ModuleContext
@@ -476,6 +477,7 @@ class MemeModule:
         try:
             if history is None:
                 history = await self._ctx.tg.fetch_history(chat_id, self._last_n)
+                history = await describe_history(self._ctx, history)
             assert self._templates is not None
             templates, templates_text = await self._templates.get(self._ctx.http, self._ctx.log)
             chat_name = await self._chat_name(chat_id)
