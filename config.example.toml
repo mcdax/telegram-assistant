@@ -58,7 +58,8 @@ timeout_s = 30
 # auto-draft on) are sent; nothing else from the chat goes along.
 # Single chats can be excluded: /settings → chat → "Bildbeschreibungen"
 # (on by default for every chat once this block is enabled). In an excluded
-# chat nothing is downloaded, described or prewarmed.
+# chat nothing is downloaded, described or prewarmed; switching off also
+# cancels descriptions that are still in progress for that chat.
 #
 # Each image is described once: results are cached in a small SQLite file
 # next to state.toml (image bytes are never stored). Failures, timeouts or a
@@ -82,7 +83,8 @@ prompt = ""
 photos = true
 image_documents = true
 
-# Images larger than this (bytes) are skipped without downloading.
+# Image files larger than this (bytes) are skipped without downloading; of a
+# photo the largest still variant within the limit is used.
 # Default 8 MiB, upper limit 14 MiB (Gemini request size).
 max_bytes = 8388608
 

@@ -9,22 +9,31 @@ format (drafting, meme, agent) shows it without further changes.
 OPT-IN: the service only exists with ``[image_descriptions] enabled = true``
 (a set API key alone does nothing). Individual chats can be excluded through
 the "Bildbeschreibungen" toggle in the settings menu; in such a chat nothing
-is downloaded, described, prewarmed or read from the cache.
+is downloaded, described, prewarmed or read from the cache. The switch is
+read again right before an image would leave for Gemini and before texts are
+put into a history, and switching a chat off cancels its jobs. Modules keep
+the RAW history for follow-up calls and describe it anew each time, so a
+follow-up after switching off carries no descriptions either.
 
 Guarantees callers rely on:
   * Never raises (except ``CancelledError``) and never takes longer than
     ``timeout_s``, measured from the start of the call (cache reads
     included); anything that fails keeps the old "photo" placeholder.
   * The event loop is never blocked: SQLite runs on one dedicated worker
-    thread, file I/O in the default thread pool.
+    thread, and there is no other file I/O (images are downloaded into
+    memory).
   * Each image is described once: results are cached in a small SQLite file
     next to ``state.toml`` and concurrent requests share one job.
   * Work is bounded: at most ``concurrency`` jobs run and ``max_queue`` wait.
     Foreground requests go before prewarm; when full, new requests keep the
-    placeholder instead of piling up.
+    placeholder instead of piling up. The same holds for the database
+    worker: a bounded number of calls may wait for it, reads that time out
+    or are cancelled before they started are skipped, and ``close()``
+    waits for it only for a limited time.
   * A cancelled or timed-out caller does not cancel the shared job; it
     finishes in the background and fills the cache for the next call.
-  * Image bytes are never kept: downloads go to a temp dir that is removed.
+  * Image bytes are never kept and never written to disk: the client
+    downloads one still image of known size into memory.
   * The file is re-checked right before the download (type, file id, size),
     so an attachment replaced in the meantime is never stored under the old
     id.
@@ -40,11 +49,10 @@ import base64
 import logging
 import os
 import re
-import shutil
 import sqlite3
-import tempfile
 import time
 from collections.abc import Callable, Iterable, Sequence
+from concurrent.futures import Future as _ThreadFuture
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
@@ -87,6 +95,13 @@ DB_RETRY_S = 60.0
 MAINTENANCE_INTERVAL_S = 6 * 3600.0
 # The copy of a corrupt cache file is kept this long for inspection.
 BROKEN_KEEP_S = 7 * 86400.0
+# Calls that may be queued for or running on the database worker thread.
+# Reads are refused first (the caller keeps placeholders); the higher limit
+# leaves room for storing results that were already paid for.
+MAX_DB_READS = 8
+MAX_DB_CALLS = 32
+# close() waits this long for the worker to close the file.
+DB_CLOSE_TIMEOUT_S = 5.0
 _PRUNE_EVERY = 50
 _OVERLOAD_LOG_EVERY_S = 60.0
 
@@ -469,11 +484,18 @@ class DescriptionCache:
             self._db = None
 
 
-def _read_image(path: Path, max_bytes: int) -> bytes:
-    size = path.stat().st_size
-    if size > max_bytes:
-        raise DescribeError(f"image too large ({size} bytes)")
-    return path.read_bytes()
+@dataclass(eq=False)
+class _DbCall:
+    """One call queued for the database thread. A call nobody waits for any
+    more is marked ``abandoned`` and skipped when the thread gets to it. (It
+    is not cancelled: a cancelled entry would stay in the executor's queue
+    uncounted, and the queue could grow behind a stuck database.)"""
+    fn: Callable[..., Any]
+    args: tuple[Any, ...]
+    abandoned: bool = False
+
+    def run(self) -> Any:
+        return None if self.abandoned else self.fn(*self.args)
 
 
 @dataclass(eq=False)
@@ -507,6 +529,11 @@ class ImageDescriber:
         self._prompt = config.effective_prompt()
         # One thread: serialises SQLite and keeps it off the event loop.
         self._db_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="img-desc-db")
+        # Calls handed to that thread and not finished yet (see _db_submit).
+        # Reads map to the asyncio future their caller waits on.
+        self._db_reads: dict[_ThreadFuture[Any], asyncio.Future[Any]] = {}
+        self._db_writes: set[_ThreadFuture[Any]] = set()
+        self._db_backlog_logged_at = float("-inf")
         self._jobs: dict[str, _Job] = {}
         self._waiting: list[_Job] = []
         self._running = 0
@@ -622,7 +649,12 @@ class ImageDescriber:
                         if result is not None:
                             known[key] = result
             for i, key in enumerate(keys):
-                if key is not None and key in known:
+                # The switch is read again: it may have been turned off while
+                # this call was waiting.
+                if (
+                    key is not None and key in known
+                    and not self._closed and self._chat_enabled(out[i].chat_id)
+                ):
                     out[i] = with_description(out[i], known[key])
         except asyncio.CancelledError:
             raise
@@ -668,11 +700,44 @@ class ImageDescriber:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._jobs.clear()
+        # Callers still waiting for a cache read are released; queued writes
+        # stay (results that were paid for). The file is closed behind them
+        # on the worker thread, but a stuck worker must not hold up the
+        # shutdown.
+        for waiter in self._db_reads.values():
+            waiter.cancel()
+        self._db_reads.clear()
         try:
-            await self._db(self._cache.close)
+            closing = self._db_pool.submit(self._cache.close)
         except RuntimeError:  # pool already shut down (second close)
-            pass
+            closing = None
+        if closing is not None:
+            done, _ = await asyncio.wait(
+                [asyncio.wrap_future(closing)], timeout=DB_CLOSE_TIMEOUT_S
+            )
+            if not done:
+                log.warning(
+                    "image description cache still busy after %.0fs; closing it in the background",
+                    DB_CLOSE_TIMEOUT_S,
+                )
         self._db_pool.shutdown(wait=False)
+
+    def chat_switched_off(self, chat_id: int) -> None:
+        """Stop everything that is under way for ``chat_id`` (called by the
+        settings switch). Waiting jobs are dropped, running ones cancelled —
+        before the download, during it or during the request. Their waiters
+        get the placeholder; nothing is remembered as a failure."""
+        for job in list(self._jobs.values()):
+            if job.message.chat_id != chat_id:
+                continue
+            if job.task is not None:
+                job.task.cancel()  # _finished() resolves the future
+                continue
+            if job in self._waiting:
+                self._waiting.remove(job)
+            self._jobs.pop(job.key, None)
+            if not job.future.done():
+                job.future.set_result(None)
 
     # ---------- selection ----------
 
@@ -686,7 +751,8 @@ class ImageDescriber:
         assert att is not None
         if not (self._cfg.photos if att.type == "photo" else self._cfg.image_documents):
             return None
-        if att.size is not None and att.size > self._cfg.max_bytes:
+        # Files only: of a photo the client picks a variant within the limit.
+        if att.type != "photo" and att.size is not None and att.size > self._cfg.max_bytes:
             return None
         if not self._chat_enabled(message.chat_id):
             return None
@@ -694,23 +760,74 @@ class ImageDescriber:
 
     # ---------- database worker ----------
 
-    async def _db(self, fn: Callable[..., T], *args: Any) -> T:
-        return await asyncio.get_running_loop().run_in_executor(self._db_pool, fn, *args)
+    def _db_submit(
+        self, call: _DbCall, *, read: bool
+    ) -> _ThreadFuture[Any] | None:
+        """Hand one call to the database thread, or None when too many are
+        already waiting for it (or the service is shut down). Bounded like the
+        job queue: a stuck database must not grow a backlog. A call counts
+        until the thread has dealt with it, abandoned or not."""
+        self._db_reads = {op: w for op, w in self._db_reads.items() if not op.done()}
+        self._db_writes = {op for op in self._db_writes if not op.done()}
+        if len(self._db_reads) + len(self._db_writes) >= (MAX_DB_READS if read else MAX_DB_CALLS):
+            now = time.monotonic()
+            if now - self._db_backlog_logged_at >= _OVERLOAD_LOG_EVERY_S:
+                self._db_backlog_logged_at = now
+                log.warning(
+                    "image description cache busy (%d reads, %d writes pending): skipping",
+                    len(self._db_reads), len(self._db_writes),
+                )
+            return None
+        try:
+            return self._db_pool.submit(call.run)
+        except RuntimeError:  # pool shut down
+            return None
+
+    async def _db_read(
+        self, fn: Callable[..., T], *args: Any, deadline: float | None = None
+    ) -> T | None:
+        """Result of a read on the database thread; None if it was refused
+        (backlog) or did not answer before ``deadline``. When the caller
+        times out or is cancelled, a read that has not started yet is
+        abandoned (skipped by the thread); one that is already running
+        finishes on its own."""
+        call = _DbCall(fn, args)
+        op = self._db_submit(call, read=True)
+        if op is None:
+            return None
+        loop = asyncio.get_running_loop()
+        waiter = asyncio.wrap_future(op)
+        self._db_reads[op] = waiter
+        timeout = None if deadline is None else max(0.0, deadline - loop.time())
+        try:
+            done, _ = await asyncio.wait([waiter], timeout=timeout)
+        except asyncio.CancelledError:
+            call.abandoned = True
+            raise
+        if not done or waiter.cancelled():  # too slow / released by close()
+            call.abandoned = True
+            return None
+        return waiter.result()
+
+    async def _db_write(self, fn: Callable[..., Any], *args: Any) -> None:
+        """Run a write on the database thread (skipped when the backlog is
+        full). Shielded: once queued it is carried out even if the caller is
+        cancelled."""
+        op = self._db_submit(_DbCall(fn, args), read=False)
+        if op is not None:
+            self._db_writes.add(op)
+            await asyncio.shield(asyncio.wrap_future(op))
 
     async def _read_cache(self, keys: list[str], deadline: float) -> dict[str, str] | None:
         """Cached descriptions, or None if the database did not answer before
-        ``deadline`` (e.g. file locked). The read itself is not cancelled."""
-        loop = asyncio.get_running_loop()
-        read = loop.run_in_executor(self._db_pool, self._cache.get_many, keys)
-        done, _ = await asyncio.wait([read], timeout=max(0.0, deadline - loop.time()))
-        if not done:
-            return None
-        return dict(read.result())
+        ``deadline`` (e.g. file locked) or is backed up."""
+        found = await self._db_read(self._cache.get_many, keys, deadline=deadline)
+        return None if found is None else dict(found)
 
     async def _maintain_forever(self) -> None:
         while True:
             try:
-                await self._db(self._cache.maintain)
+                await self._db_write(self._cache.maintain)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -793,16 +910,27 @@ class ImageDescriber:
         key, message = job.key, job.message
         started = time.monotonic()
         try:
-            # Prewarm queues without looking; also covers a result that
-            # landed while this job was waiting.
-            cached = await self._db(self._cache.get, key)
-            if cached is not None:
-                job.future.set_result(cached)
-                return
-            if not self._chat_enabled(message.chat_id):
-                return  # switched off while waiting
             async with asyncio.timeout(self._cfg.background_timeout_s):
+                if not self._allowed(message):
+                    return  # switched off while waiting
+                # Prewarm queues without looking; also covers a result that
+                # landed while this job was waiting.
+                cached = await self._db_read(self._cache.get, key)
+                if cached is not None:
+                    if self._allowed(message):
+                        job.future.set_result(cached)
+                    return
+                if not self._allowed(message):
+                    return
                 data, mime = await self._download(message)
+                # Last look before the image leaves for Google: the chat may
+                # have been switched off during the download.
+                if not self._allowed(message):
+                    log.debug(
+                        "image description dropped chat=%s id=%s: switched off meanwhile",
+                        message.chat_id, message.message_id,
+                    )
+                    return
                 text = await gemini_describe(
                     self._http, api_key=self._api_key, model=self._cfg.model,
                     data=data, mime_type=mime, timeout_s=self._cfg.background_timeout_s,
@@ -820,35 +948,34 @@ class ImageDescriber:
             return
         # Waiters get the text first; a slow or locked database must not
         # delay them.
-        job.future.set_result(text)
+        if self._allowed(message):
+            job.future.set_result(text)
         log.debug(
             "image described chat=%s id=%s in %.1fs len=%d",
             message.chat_id, message.message_id, time.monotonic() - started, len(text),
         )
         # Shielded: a result that was paid for is stored even if the service
         # is closing; close() queues behind it on the same worker thread.
-        await asyncio.shield(self._db(self._cache.put, key, text, self._cfg.model))
+        await self._db_write(self._cache.put, key, text, self._cfg.model)
+
+    def _allowed(self, message: Message) -> bool:
+        """Read fresh on every use: service running and chat not excluded."""
+        return not self._closed and self._chat_enabled(message.chat_id)
 
     async def _download(self, message: Message) -> tuple[bytes, str]:
-        """Image bytes + MIME type. The temp dir is removed on every exit
-        path, including cancellation: image bytes are never kept on disk."""
-        make = asyncio.ensure_future(asyncio.to_thread(tempfile.mkdtemp, prefix="tg-img-"))
-        try:
-            tmp = Path(await asyncio.shield(make))
-        except asyncio.CancelledError:
-            make.add_done_callback(_remove_made_dir)
-            raise
-        try:
-            # ``expected`` makes the client compare the message as it is now
-            # with what was seen in the history (type, file id, size) and
-            # refuse a replaced or oversized attachment before downloading.
-            path = await self._tg.download_media(
-                message.message_id, message.chat_id, tmp,
-                expected=message.attachment, max_bytes=self._cfg.max_bytes,
-            )
-            data = await asyncio.to_thread(_read_image, Path(path), self._cfg.max_bytes)
-        finally:
-            await asyncio.shield(asyncio.to_thread(shutil.rmtree, tmp, True))
+        """Image bytes + MIME type, held in memory only.
+
+        ``expected`` makes the client compare the message as it is now with
+        what was seen in the history (type, file id, size) and refuse a
+        replaced attachment; ``max_bytes`` makes it pick one still image of
+        known size within the limit. Both happen before any download."""
+        max_bytes = self._cfg.max_bytes
+        data = await self._tg.download_image(
+            message.message_id, message.chat_id,
+            expected=message.attachment, max_bytes=max_bytes,
+        )
+        if len(data) > max_bytes:
+            raise DescribeError(f"image too large ({len(data)} bytes)")
         mime = sniff_mime(data)
         if mime is None:
             raise DescribeError("unsupported image format")
@@ -863,11 +990,6 @@ class ImageDescriber:
         self._failed_at[key] = now
 
 
-def _remove_made_dir(made: asyncio.Future[str]) -> None:
-    if not made.cancelled() and made.exception() is None:
-        shutil.rmtree(made.result(), ignore_errors=True)
-
-
 # ---------- per-chat switch (settings menu) ----------
 
 def chat_enabled(state: ModuleState, chat_id: int) -> bool:
@@ -875,15 +997,24 @@ def chat_enabled(state: ModuleState, chat_id: int) -> bool:
     return bool(state.get(STATE_BUCKET, str(chat_id), default=True))
 
 
-def chat_toggle(state: ModuleState) -> Toggle:
+def chat_toggle(
+    state: ModuleState, *, on_switched_off: Callable[[int], None] | None = None
+) -> Toggle:
     """The "Bildbeschreibungen" switch. Only offered while the service is
-    active; read on every use, so a change applies to the next image."""
+    active; read on every use, so a change applies to the next image.
+    ``on_switched_off`` (``ImageDescriber.chat_switched_off``) is called after
+    a chat was turned off and stops what is already under way for it."""
+    def set_enabled(chat_id: int, on: bool) -> None:
+        state.set(STATE_BUCKET, str(chat_id), on)
+        if not on and on_switched_off is not None:
+            on_switched_off(chat_id)
+
     return Toggle(
         module=STATE_MODULE,
         bucket=STATE_BUCKET,
         label=TOGGLE_LABEL,
         is_on=lambda chat_id: chat_enabled(state, chat_id),
-        set=lambda chat_id, on: state.set(STATE_BUCKET, str(chat_id), on),
+        set=set_enabled,
         chats=lambda: chat_ids(state.keys(STATE_BUCKET)),
         default_on=True,
     )
@@ -901,7 +1032,12 @@ async def describe_history(
 ) -> list[Message]:
     """Module-side entry point: history with image descriptions, or unchanged
     when the service is off, ``feature`` is switched off or a chat is
-    excluded. Safe to call unconditionally."""
+    excluded. Safe to call unconditionally.
+
+    Call it right before every model call and keep the RAW history for later
+    calls (clarification rounds, meme variants): a described history must not
+    be reused, the chat may have been switched off in between. Repeated calls
+    are cheap, they are answered from the cache."""
     describer = _describer(ctx)
     if describer is None:
         return list(history)

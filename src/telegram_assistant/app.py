@@ -211,7 +211,10 @@ class _Services:
                 out.extend(m.toggles())
         if self._app._image_describer is not None:
             # Only while the service runs: nothing to switch off otherwise.
-            out.append(_images.chat_toggle(self._app._image_state))
+            out.append(_images.chat_toggle(
+                self._app._image_state,
+                on_switched_off=self._app._image_describer.chat_switched_off,
+            ))
         return out
 
     def module_config(self, name: str) -> dict[str, Any]:

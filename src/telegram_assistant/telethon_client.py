@@ -12,6 +12,7 @@ from typing import Awaitable, Callable
 
 from telethon import TelegramClient as _Telethon
 from telethon import events as _events
+from telethon.tl import types as _types
 from telethon.tl.functions.messages import SaveDraftRequest
 from telethon.utils import get_display_name, get_peer_id
 
@@ -157,25 +158,43 @@ class TelethonTelegramClient:
         out.reverse()
         return out
 
-    async def download_media(
+    async def download_media(self, message_id: int, chat_id: int, dest_dir: Path) -> Path:
+        messages = await self._client.get_messages(chat_id, ids=message_id)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        path = await self._client.download_media(messages, file=str(dest_dir) + "/")
+        return Path(path)
+
+    async def download_image(
         self,
         message_id: int,
         chat_id: int,
-        dest_dir: Path,
         *,
         expected: Attachment | None = None,
-        max_bytes: int | None = None,
-    ) -> Path:
+        max_bytes: int,
+    ) -> bytes:
         message = await self._client.get_messages(chat_id, ids=message_id)
-        if expected is not None or max_bytes is not None:
-            # The message was fetched again: make sure it is still the file
-            # the caller saw before downloading anything.
-            check_media_unchanged(message, expected, max_bytes)
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        path = await self._client.download_media(message, file=str(dest_dir) + "/")
-        if path is None:
-            raise MediaChangedError("message has no downloadable media")
-        return Path(path)
+        # The message was fetched again: make sure it is still the file the
+        # caller saw, then pick exactly one still image of known size.
+        check_media_unchanged(message, expected)
+        thumb, size = plan_image_download(message, max_bytes)
+
+        def guard(received: int, _total: int | None) -> None:
+            # Telegram's size fields are only announcements; stop as soon as
+            # more arrives than allowed.
+            if received > max_bytes:
+                raise MediaChangedError(f"download exceeds the limit ({received} bytes)")
+
+        # file=bytes: into memory, nothing touches the disk. ``thumb`` names
+        # the chosen photo variant; without it Telethon would take the largest
+        # entry of sizes + video_sizes, which can be an MP4.
+        data = await self._client.download_media(
+            message, file=bytes, thumb=thumb, progress_callback=guard,
+        )
+        if not isinstance(data, bytes) or not data:
+            raise MediaChangedError("message has no downloadable image")
+        if len(data) > max_bytes:
+            raise MediaChangedError(f"image too large ({len(data)} bytes, announced {size})")
+        return data
 
     async def get_chat_name(self, chat_id: int) -> str | None:
         # chat_id is Telethon's "marked" peer id (users > 0, basic groups
@@ -229,27 +248,81 @@ async def _sender_identity(source) -> tuple[str, str | None]:
 _IMAGE_DOCUMENT_MIMES = frozenset({"image/jpeg", "image/png", "image/webp", "image/heic"})
 
 
+def _variant_bytes(variant) -> int | None:
+    """Bytes of a *still* photo variant whose size Telegram states, else None.
+
+    Not counted: the stripped blur preview, vector outlines, empty sizes and
+    ``VideoSize`` (animated variants, an MP4 rather than a picture).
+    """
+    if isinstance(variant, _types.PhotoSizeProgressive):
+        size = max(variant.sizes, default=0)
+    elif isinstance(variant, _types.PhotoSize):
+        size = variant.size
+    elif isinstance(variant, _types.PhotoCachedSize):
+        size = len(variant.bytes or b"")
+    else:
+        return None
+    return int(size) if isinstance(size, int) and size > 0 else None
+
+
 def _photo_size(photo) -> int | None:
-    """Bytes of the largest variant (the one Telethon downloads), if known."""
-    best = 0
-    for variant in getattr(photo, "sizes", None) or []:
-        size = getattr(variant, "size", None)
-        if size is None and getattr(variant, "sizes", None):      # PhotoSizeProgressive
-            size = max(variant.sizes)
-        if size is None and isinstance(getattr(variant, "bytes", None), bytes):  # cached/stripped
-            size = len(variant.bytes)
-        best = max(best, int(size or 0))
-    return best or None
+    """Bytes of the largest still variant of known size, if any."""
+    sizes = [n for n in map(_variant_bytes, getattr(photo, "sizes", None) or []) if n]
+    return max(sizes, default=None)
 
 
-def check_media_unchanged(message, expected: Attachment | None, max_bytes: int | None) -> None:
+def select_photo_variant(photo, max_bytes: int):
+    """The largest still variant of known size within ``max_bytes``, as
+    ``(variant, bytes)``. Raises ``MediaChangedError`` if there is none.
+
+    The variant is later named to Telethon by its ``type`` letter, which
+    Telethon looks up in ``sizes + video_sizes``; a letter that occurs twice
+    there would be ambiguous and is refused.
+    """
+    sizes = list(getattr(photo, "sizes", None) or [])
+    best, best_bytes = None, 0
+    for variant in sizes:
+        n = _variant_bytes(variant)
+        if n is not None and best_bytes < n <= max_bytes:
+            best, best_bytes = variant, n
+    if best is None:
+        raise MediaChangedError("no photo variant of known size within the limit")
+    everything = sizes + list(getattr(photo, "video_sizes", None) or [])
+    kind = getattr(best, "type", None)
+    if not kind or sum(1 for v in everything if getattr(v, "type", None) == kind) != 1:
+        raise MediaChangedError("photo variant cannot be addressed unambiguously")
+    return best, best_bytes
+
+
+def plan_image_download(message, max_bytes: int) -> tuple[str | None, int]:
+    """What exactly to download from ``message``: ``(thumb, bytes)``.
+
+    Photos: the ``type`` of the variant from ``select_photo_variant`` (passed
+    to Telethon as ``thumb``). Image documents: ``None`` (the file itself).
+    Anything else, an unknown size or a size above ``max_bytes`` raises
+    ``MediaChangedError``; nothing is downloaded on the off chance.
+    """
+    _, current = _describe_media(message)
+    if current is None or not current.image:
+        raise MediaChangedError("message carries no describable image")
+    if current.type == "photo":
+        variant, size = select_photo_variant(message.media.photo, max_bytes)
+        return variant.type, size
+    if current.size is None:
+        raise MediaChangedError("image size unknown")
+    if current.size > max_bytes:
+        raise MediaChangedError(f"media too large ({current.size} bytes)")
+    return None, current.size
+
+
+def check_media_unchanged(message, expected: Attachment | None) -> None:
     """Raise ``MediaChangedError`` unless ``message`` (just fetched again)
-    still carries ``expected`` and is within ``max_bytes``.
+    still carries ``expected``.
 
     Between reading the history and downloading, a message can be deleted or
     its attachment replaced by an edit. Without this check the new file would
-    be downloaded, sent on and cached under the old file's id, and a size
-    limit checked on the old file would not apply to it.
+    be downloaded, sent on and cached under the old file's id. The size limit
+    is applied to the current file separately (``plan_image_download``).
     """
     if message is None:
         raise MediaChangedError("message no longer exists")
@@ -261,8 +334,6 @@ def check_media_unchanged(message, expected: Attachment | None, max_bytes: int |
         now = (current.type, current.media_id, current.image, current.size)
         if seen != now:
             raise MediaChangedError("attachment was replaced")
-    if max_bytes is not None and current.size is not None and current.size > max_bytes:
-        raise MediaChangedError(f"media too large ({current.size} bytes)")
 
 
 def _describe_media(message) -> tuple[str, Attachment | None]:

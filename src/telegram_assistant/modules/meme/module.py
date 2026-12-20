@@ -475,7 +475,10 @@ class MemeModule:
         try:
             if history is None:
                 history = await self._ctx.tg.fetch_history(chat_id, self._last_n)
-                history = await describe_history(self._ctx, history, feature="meme")
+            # ``history`` stays raw (it is kept in PendingMeme for variants
+            # and corrections); descriptions are added for this call only, so
+            # the per-chat switch is honoured every time.
+            described = await describe_history(self._ctx, history, feature="meme")
             assert self._templates is not None
             templates, templates_text = await self._templates.get(self._ctx.http, self._ctx.log)
             chat_name = await self._chat_name(chat_id)
@@ -485,7 +488,7 @@ class MemeModule:
             )
             prompt = build_prompt(
                 description=description, chat_id=chat_id, chat_title=chat_name,
-                history=history, variation=variation,
+                history=described, variation=variation,
                 corrections=corrections,
             )
             spec, path = await self._produce(system, prompt, templates)

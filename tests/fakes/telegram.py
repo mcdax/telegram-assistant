@@ -1,6 +1,7 @@
 """In-memory TelegramClient for tests."""
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,14 +32,16 @@ class FakeTelegramClient:
     edits: list[EditedMessage] = field(default_factory=list)
     history: dict[int, list[Message]] = field(default_factory=dict)
     names: dict[int, str] = field(default_factory=dict)
-    # Bytes served by download_media, keyed by message_id (default: fake bytes).
+    # Bytes served by download_image, keyed by message_id (default: fake bytes).
     media: dict[int, bytes] = field(default_factory=dict)
     downloads: list[tuple[int, int]] = field(default_factory=list)  # (chat_id, message_id)
-    download_dirs: list[Path] = field(default_factory=list)
+    download_attempts: list[tuple[int, int]] = field(default_factory=list)
     download_error: Exception | None = None
+    # If set, download_image waits here after its checks (a slow download).
+    download_gate: asyncio.Event | None = None
     # What a message carries *now*, if different from what the history showed
     # (attachment replaced by an edit; None = message deleted). Checked like
-    # the real client does when ``expected`` is passed to download_media.
+    # the real client does when ``expected`` is passed to download_image.
     current_attachments: dict[int, Attachment | None] = field(default_factory=dict)
 
     async def send_message(
@@ -59,28 +62,35 @@ class FakeTelegramClient:
     async def fetch_history(self, chat_id: int, n: int) -> list[Message]:
         return list(self.history.get(chat_id, []))[-n:]
 
-    async def download_media(
+    async def download_media(self, message_id: int, chat_id: int, dest_dir: Path) -> Path:
+        p = dest_dir / f"msg-{message_id}.bin"
+        p.write_bytes(b"fake-media")
+        return p
+
+    async def download_image(
         self,
         message_id: int,
         chat_id: int,
-        dest_dir: Path,
         *,
         expected: Attachment | None = None,
-        max_bytes: int | None = None,
-    ) -> Path:
-        self.download_dirs.append(dest_dir)
+        max_bytes: int,
+    ) -> bytes:
+        self.download_attempts.append((chat_id, message_id))
         if self.download_error is not None:
             raise self.download_error
         if message_id in self.current_attachments:
             current = self.current_attachments[message_id]
             if expected is not None and current != expected:
                 raise MediaChangedError("attachment was replaced")
-            if current is not None and max_bytes is not None and (current.size or 0) > max_bytes:
+            if (
+                current is not None and current.type != "photo"
+                and (current.size or 0) > max_bytes
+            ):
                 raise MediaChangedError("media too large")
         self.downloads.append((chat_id, message_id))
-        p = dest_dir / f"msg-{message_id}.bin"
-        p.write_bytes(self.media.get(message_id, b"fake-media"))
-        return p
+        if self.download_gate is not None:
+            await self.download_gate.wait()
+        return self.media.get(message_id, b"fake-media")
 
     async def get_chat_name(self, chat_id: int) -> str | None:
         return self.names.get(chat_id)

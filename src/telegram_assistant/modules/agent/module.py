@@ -296,8 +296,10 @@ class AgentModule:
         # Cancel any active clarification session (Option A: serial).
         self._cancel_active_session()
 
+        # Raw history. Image descriptions are added per model call in
+        # _invoke_llm, so a clarification round after the chat's
+        # "Bildbeschreibungen" switch was turned off carries none.
         history = await self._ctx.tg.fetch_history(chat_id, self._last_n)
-        history = await describe_history(self._ctx, history, feature="agent")
 
         # First LLM call
         try:
@@ -446,6 +448,9 @@ class AgentModule:
         instruction: str,
     ) -> str:
         assert self._ctx is not None
+        # ``history`` is raw; describe it now (cache hits after the first
+        # call) so the per-chat switch is honoured on every call.
+        history = await describe_history(self._ctx, history, feature="agent")
         # Inject the clarify protocol into the system prompt
         full_instruction = instruction + _CLARIFY_SYSTEM_SUFFIX
 

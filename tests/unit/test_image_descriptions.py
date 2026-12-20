@@ -185,14 +185,22 @@ async def test_image_document_keeps_filename(tmp_path, tg, http, monkeypatch):
     await describer.close()
 
 
-async def test_temp_download_is_removed(tmp_path, tg, http, monkeypatch):
-    fake_gemini.install(monkeypatch)
+async def test_image_never_touches_the_disk(tmp_path, tg, http, monkeypatch):
+    """The image is downloaded into memory: no temp dir, no file, nothing to
+    clean up — also not when the job is cancelled mid-download."""
+    made: list[str] = []
+    monkeypatch.setattr("tempfile.mkdtemp", lambda *a, **k: made.append("dir") or str(tmp_path))
+    monkeypatch.setattr("tempfile.mkstemp", lambda *a, **k: made.append("file"))
+    fake = fake_gemini.install(monkeypatch)
     describer = make(tmp_path, tg, http, monkeypatch)
     await describer.describe_history([make_photo_message(CHAT, "alice", 1)])
-    [tmp_dir] = tg.download_dirs
-    assert not tmp_dir.exists()
-    assert sorted(p.name for p in tmp_path.iterdir() if not p.name.startswith(CACHE_FILENAME)) == []
+    assert fake.calls[0]["data"] == JPEG_BYTES
+    tg.download_gate = asyncio.Event()
+    describer.prewarm([make_photo_message(CHAT, "alice", 2)])
+    await _until(lambda: (CHAT, 2) in tg.downloads)
     await describer.close()
+    assert made == []
+    assert sorted(p.name for p in tmp_path.iterdir() if not p.name.startswith(CACHE_FILENAME)) == []
 
 
 # ---------- cache ----------
@@ -400,13 +408,18 @@ async def test_download_error_and_unsupported_bytes_fall_back(tmp_path, tg, http
 async def test_oversized_image_is_not_sent(tmp_path, tg, http, monkeypatch):
     fake = fake_gemini.install(monkeypatch)
     describer = make(tmp_path, tg, http, monkeypatch, max_bytes=2000)
-    # Size known from the history: not even downloaded.
-    out = await describer.describe_history([make_photo_message(CHAT, "a", 1, size=2001)])
-    assert descriptions(out) == ["photo"] and tg.download_dirs == []
-    # Size unknown: the downloaded file is checked before it is sent.
+    # File size known from the history: not even asked for.
+    out = await describer.describe_history([image_doc(1, size=2001)])
+    assert descriptions(out) == ["document: plan.png"] and tg.download_attempts == []
+    # A photo is asked for (the client picks a variant within the limit) …
+    seen = make_photo_message(CHAT, "a", 4, size=2001)
+    out = await describer.describe_history([seen])
+    assert descriptions(out) == ["Foto: Ein Hund auf einer Wiese."]
+    assert tg.download_attempts == [(CHAT, 4)]
+    # … and whatever comes back is checked again before it is sent.
     tg.media[2] = JPEG_BYTES + b"x" * 3000
     out = await describer.describe_history([make_photo_message(CHAT, "a", 2)])
-    assert descriptions(out) == ["photo"] and fake.calls == []
+    assert descriptions(out) == ["photo"] and len(fake.calls) == 1
     # Within the limit: described.
     out = await describer.describe_history([make_photo_message(CHAT, "a", 3, size=2000)])
     assert descriptions(out) == ["Foto: Ein Hund auf einer Wiese."]
@@ -431,7 +444,6 @@ async def test_replaced_attachment_is_not_described(tmp_path, tg, http, monkeypa
     assert descriptions(out) == ["photo"]
     assert fake.calls == [] and tg.downloads == []
     assert describer._cache.count() == 0
-    assert not tg.download_dirs[0].exists()
     await describer.close()
 
 
@@ -485,7 +497,7 @@ async def test_cancelled_caller_does_not_cancel_shared_work(tmp_path, tg, http, 
     await describer.close()
 
 
-async def test_close_cancels_inflight_and_removes_temp(tmp_path, tg, http, monkeypatch):
+async def test_close_cancels_inflight(tmp_path, tg, http, monkeypatch):
     fake = fake_gemini.install(monkeypatch)
     fake.gate = asyncio.Event()
     describer = make(tmp_path, tg, http, monkeypatch)
@@ -494,7 +506,6 @@ async def test_close_cancels_inflight_and_removes_temp(tmp_path, tg, http, monke
     assert fake.running == 1
     await describer.close()
     assert fake.running == 0 and describer._jobs == {} and describer._waiting == []
-    assert not tg.download_dirs[0].exists()
     # After close nothing new is started and nothing raises.
     out = await describer.describe_history([make_photo_message(CHAT, "alice", 2)])
     assert descriptions(out) == ["photo"]
@@ -656,7 +667,7 @@ async def test_feature_switches(tmp_path, tg, http, monkeypatch):
     history = [make_photo_message(CHAT, "a", 1)]
     assert await describer.describe_history(history, feature="meme") == history
     assert await describer.describe_history(history, feature="agent") == history
-    assert fake.calls == [] and tg.download_dirs == []
+    assert fake.calls == [] and tg.download_attempts == []
     out = await describer.describe_history(history, feature="drafting")
     assert descriptions(out) == ["Foto: Ein Hund auf einer Wiese."]
     # Switched off means off: not even a cached description is shown.
@@ -670,7 +681,7 @@ async def test_prewarm_can_be_switched_off(tmp_path, tg, http, monkeypatch, cfg)
     describer = make(tmp_path, tg, http, monkeypatch, **cfg)
     describer.prewarm([make_photo_message(CHAT, "a", 1)])
     await asyncio.sleep(0.05)
-    assert fake.calls == [] and tg.download_dirs == [] and describer._jobs == {}
+    assert fake.calls == [] and tg.download_attempts == [] and describer._jobs == {}
     await describer.close()
 
 
@@ -995,3 +1006,198 @@ def test_corrupt_copy_is_single_and_removed_after_a_while(tmp_path):
     assert cache.get("k") == "d"
     cache.maintain()  # nothing there: no error
     cache.close()
+
+
+# ---------- opt-out applies at every step ----------
+
+async def test_chat_switched_off_during_download_sends_nothing(tmp_path, tg, http, monkeypatch):
+    """The switch is read again right before the image would go to Gemini."""
+    fake = fake_gemini.install(monkeypatch)
+    tg.download_gate = asyncio.Event()
+    off: set[int] = set()
+    describer = make(tmp_path, tg, http, monkeypatch, chat_enabled=lambda c: c not in off)
+    history = [make_photo_message(CHAT, "a", 1)]
+    waiter = asyncio.create_task(describer.describe_history(history))
+    await _until(lambda: tg.downloads == [(CHAT, 1)])
+    off.add(CHAT)                      # state changed, nobody told the service
+    tg.download_gate.set()
+    assert await waiter == history
+    await _until(lambda: describer._jobs == {})
+    assert fake.calls == [] and describer._cache.count() == 0
+    # Not a failure: switched back on, the very next call describes it.
+    off.clear()
+    out = await describer.describe_history(history)
+    assert descriptions(out) == ["Foto: Ein Hund auf einer Wiese."]
+    await describer.close()
+
+
+async def test_description_arriving_after_switch_off_is_not_shown(tmp_path, tg, http, monkeypatch):
+    fake = fake_gemini.install(monkeypatch)
+    fake.gate = asyncio.Event()
+    off: set[int] = set()
+    describer = make(tmp_path, tg, http, monkeypatch, chat_enabled=lambda c: c not in off)
+    history = [make_photo_message(CHAT, "a", 1)]
+    waiter = asyncio.create_task(describer.describe_history(history))
+    await _until(lambda: fake.running == 1)
+    off.add(CHAT)
+    fake.gate.set()                    # the request was already out and answers
+    assert await waiter == history
+    await describer.close()
+
+
+async def test_switching_a_chat_off_cancels_its_jobs_only(tmp_path, tg, http, monkeypatch):
+    fake = fake_gemini.install(monkeypatch)
+    fake.gate = asyncio.Event()
+    off: set[int] = set()
+    describer = make(tmp_path, tg, http, monkeypatch, concurrency=1,
+                     chat_enabled=lambda c: c not in off)
+    running = [make_photo_message(CHAT, "a", 1)]
+    waiter = asyncio.create_task(describer.describe_history(running))
+    await _until(lambda: fake.running == 1)
+    describer.prewarm([make_photo_message(CHAT, "a", 2), make_photo_message(43, "b", 3)])
+    assert len(describer._waiting) == 2
+
+    off.add(CHAT)
+    describer.chat_switched_off(CHAT)
+    # The running request is aborted and its caller released at once; the
+    # waiting job of this chat is gone, the other chat's job takes the slot.
+    assert await asyncio.wait_for(waiter, 1.0) == running
+    await _until(lambda: (43, 3) in tg.downloads)
+    assert tg.downloads == [(CHAT, 1), (43, 3)]
+    assert [j.message.chat_id for j in describer._jobs.values()] == [43]
+    assert describer._failed_at == {} and describer._cache.count() == 0
+    fake.gate.set()
+    await _until(lambda: describer._jobs == {})
+    assert describer._cache.get("photo:3") is not None
+    await describer.close()
+
+
+async def test_switching_off_during_the_download_cancels_it(tmp_path, tg, http, monkeypatch):
+    fake = fake_gemini.install(monkeypatch)
+    tg.download_gate = asyncio.Event()     # never set: the download hangs
+    describer = make(tmp_path, tg, http, monkeypatch)
+    waiter = asyncio.create_task(describer.describe_history([make_photo_message(CHAT, "a", 1)]))
+    await _until(lambda: tg.downloads == [(CHAT, 1)])
+    describer.chat_switched_off(CHAT)
+    assert descriptions(await asyncio.wait_for(waiter, 1.0)) == ["photo"]
+    assert fake.calls == [] and describer._jobs == {} and describer._running == 0
+    await describer.close()
+
+
+def test_chat_toggle_reports_switching_off(tmp_path):
+    from telegram_assistant.state import RuntimeState
+
+    state = RuntimeState(tmp_path / "state.toml").for_module(idesc.STATE_MODULE)
+    switched_off: list[int] = []
+    toggle = idesc.chat_toggle(state, on_switched_off=switched_off.append)
+    toggle.set(5, True)
+    assert switched_off == []
+    toggle.set(5, False)
+    toggle.set(6, False)
+    toggle.set(5, True)
+    # Called after the state was written, and only for "off".
+    assert switched_off == [5, 6] and not toggle.is_on(6) and toggle.is_on(5)
+
+
+# ---------- bounded database queue ----------
+
+def _block_reads(describer, monkeypatch):
+    """Make cache reads hang on the worker thread until ``release`` is set."""
+    import threading
+
+    release = threading.Event()
+    started: list[list[str]] = []
+
+    def blocked(keys):
+        started.append(list(keys))
+        release.wait(10)
+        return {}
+
+    monkeypatch.setattr(describer._cache, "get_many", blocked)
+    return release, started
+
+
+def _pool_backlog(describer) -> int:
+    """Entries in the executor's queue (waiting for the worker thread)."""
+    return describer._db_pool._work_queue.qsize()
+
+
+async def test_timed_out_cache_reads_do_not_pile_up(tmp_path, tg, http, monkeypatch):
+    """Stuck database: every history call gives up in time, the queue behind
+    the worker stays within the limit, and abandoned reads never run."""
+    fake = fake_gemini.install(monkeypatch)
+    describer = make(tmp_path, tg, http, monkeypatch)
+    await asyncio.sleep(0.05)           # startup maintenance is through
+    set_cfg(describer, timeout_s=0.05)
+    release, started = _block_reads(describer, monkeypatch)
+    try:
+        t0 = time.monotonic()
+        for i in range(1, 41):
+            history = [make_photo_message(CHAT, "a", i)]
+            assert await describer.describe_history(history) == history
+            assert _pool_backlog(describer) <= idesc.MAX_DB_READS - 1
+        # Once the allowance is used up, calls return at once, not after
+        # their timeout.
+        assert time.monotonic() - t0 < idesc.MAX_DB_READS * 0.05 + 1.0
+        assert len(started) == 1 and len(describer._db_reads) == idesc.MAX_DB_READS
+    finally:
+        release.set()
+    await _until(lambda: all(op.done() for op in describer._db_reads))
+    # The reads that were abandoned in the queue were skipped, not executed.
+    assert len(started) == 1 and fake.calls == [] and _pool_backlog(describer) == 0
+    # The database answers again: back to normal.
+    monkeypatch.undo()
+    fake_gemini.install(monkeypatch)
+    set_cfg(describer, timeout_s=5.0)
+    out = await describer.describe_history([make_photo_message(CHAT, "a", 1)])
+    assert descriptions(out) == ["Foto: Ein Hund auf einer Wiese."]
+    await describer.close()
+
+
+async def test_cache_reads_are_limited_and_skipped_after_cancel(tmp_path, tg, http, monkeypatch):
+    fake_gemini.install(monkeypatch)
+    describer = make(tmp_path, tg, http, monkeypatch)
+    await asyncio.sleep(0.05)
+    set_cfg(describer, timeout_s=5.0)
+    release, started = _block_reads(describer, monkeypatch)
+    try:
+        histories = [[make_photo_message(CHAT, "a", i)] for i in range(1, 21)]
+        callers = [asyncio.create_task(describer.describe_history(h)) for h in histories]
+        await _until(lambda: len(started) == 1)
+        await asyncio.sleep(0.05)
+        # One running, the rest of the allowance queued; everyone beyond that
+        # got the placeholder at once instead of queueing.
+        assert _pool_backlog(describer) == idesc.MAX_DB_READS - 1
+        refused = [c for c in callers if c.done()]
+        assert len(refused) == len(callers) - idesc.MAX_DB_READS
+        assert all(c.result() == h for c, h in zip(callers, histories) if c.done())
+        for caller in callers:
+            caller.cancel()
+        await asyncio.gather(*callers, return_exceptions=True)
+    finally:
+        release.set()
+    await _until(lambda: all(op.done() for op in describer._db_reads))
+    # The cancelled callers' queued reads were skipped by the worker.
+    assert len(started) == 1 and _pool_backlog(describer) == 0
+    await describer.close()
+
+
+async def test_close_does_not_wait_forever_for_a_stuck_database(tmp_path, tg, http, monkeypatch):
+    fake_gemini.install(monkeypatch)
+    monkeypatch.setattr(idesc, "DB_CLOSE_TIMEOUT_S", 0.2)
+    describer = make(tmp_path, tg, http, monkeypatch)
+    set_cfg(describer, timeout_s=0.05)
+    release, started = _block_reads(describer, monkeypatch)
+    try:
+        await describer.describe_history([make_photo_message(CHAT, "a", 1)])
+        queued = asyncio.create_task(describer.describe_history([make_photo_message(CHAT, "a", 2)]))
+        await asyncio.sleep(0)
+        t0 = time.monotonic()
+        await describer.close()
+        assert 0.15 < time.monotonic() - t0 < 1.0
+        assert descriptions(await queued) == ["photo"]
+    finally:
+        release.set()
+    # The file is still closed once the worker is free again.
+    await _until(lambda: describer._cache._closed)
+    assert len(started) == 1

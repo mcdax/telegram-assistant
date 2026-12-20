@@ -233,11 +233,14 @@ It also needs `GEMINI_API_KEY` in the environment (or the variable named by
 - **Per chat:** once enabled, every chat has a **Bildbeschreibungen** switch in
   `/settings` (on by default). Switch it off to keep a chat's pictures away from
   Google: nothing from that chat is downloaded, described or prewarmed, and its
-  photos stay `photo`. `/settings` → *Übersicht* lists such chats as
+  photos stay `photo`. This takes effect at once: descriptions still in
+  progress for that chat are cancelled, and follow-ups of an already running
+  feature (agent clarification, meme *Nochmal* / correction) no longer contain
+  descriptions. `/settings` → *Übersicht* lists such chats as
   "Bildbeschreibungen aus". The switch is hidden while the feature is off.
 - **Cached:** each image is described once; results live in
   `image_descriptions.sqlite` next to `state.toml` (30 days / 5000 entries by
-  default) and survive restarts. Image files are never kept. Expired entries are
+  default) and survive restarts. Images are only held in memory for the request, never written to disk. Expired entries are
   deleted at start and every few hours.
 - **Never blocking:** at most 6 new images per run, 15 s in total; on error,
   timeout, overload or missing key the old `photo` placeholder is used. Late
@@ -260,7 +263,7 @@ Everything is configurable in `[image_descriptions]`:
 | `prompt` | `""` | Own prompt; empty = built-in, `{language}` is filled in |
 | `photos` | `true` | Describe photos |
 | `image_documents` | `true` | Describe pictures sent as file (JPEG/PNG/WebP/HEIC) |
-| `max_bytes` | `8388608` | Larger images are skipped without download (max 14 MiB) |
+| `max_bytes` | `8388608` | Larger image files are skipped without download; of a photo the largest still variant within the limit is used (max 14 MiB) |
 | `timeout_s` | `15` | Longest a run waits for descriptions |
 | `background_timeout_s` | `60` | Limit for one download + request in the background |
 | `retry_after_s` | `60` | Pause before a failed image is tried again |

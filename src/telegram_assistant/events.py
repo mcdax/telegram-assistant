@@ -22,7 +22,7 @@ class Attachment:
     # True for still images the image-description service may download and
     # describe (photos, small image documents).
     image: bool = False
-    # File size in bytes when Telegram reports it (photos: largest variant).
+    # File size in bytes when Telegram reports it (photos: largest still variant).
     # With media_id it lets a download verify the file is still the same.
     size: int | None = None
 

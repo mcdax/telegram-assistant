@@ -19,7 +19,7 @@ from telegram_assistant.modules.meme.module import MemeModule
 from telegram_assistant.modules.settings_menu.module import SettingsMenuModule
 from tests.fakes import gemini as fake_gemini
 from tests.fakes.bot_api import OWNER, FakeBotApi, callback, owner_text, users_shared
-from tests.fakes.llm import RecordingLLM
+from tests.fakes.llm import RecordingLLM, ScriptedLLM
 from tests.fakes.prompts import fenced, fenced_json
 from tests.fakes.telegram import (
     JPEG_BYTES,
@@ -398,7 +398,7 @@ async def test_chat_switch_turns_everything_off_for_that_chat(tmp_path, tg, http
     await app.inject_incoming(IncomingMessage(photo))
     await app.drain()
     await asyncio.sleep(0.05)
-    assert gemini.calls == [] and tg.downloads == [] and tg.download_dirs == []
+    assert gemini.calls == [] and tg.downloads == [] and tg.download_attempts == []
 
     api.push(owner_text("📋 Übersicht"))
     sends = await api.wait_for("sendMessage", count=3)
@@ -425,3 +425,141 @@ async def test_chat_switch_survives_restart(tmp_path, tg, http, gemini):
         assert "[attachment: photo]" in llm.calls[0]
         await app.stop()
     assert gemini.calls == [] and tg.downloads == []
+
+
+# ---------- switched off later: follow-up calls carry no descriptions ----------
+
+async def test_agent_clarification_after_switch_off_has_no_description(
+    tmp_path, tg, http, gemini, monkeypatch,
+):
+    """The first call saw the description. The chat is then switched off; the
+    clarification round must be built from the raw history again."""
+    monkeypatch.setenv("AGENT_BOT_TOKEN", "123:tok")
+    sent: list[str] = []
+
+    async def fake_send(http_, token, *, chat_id, text, parse_mode=None):
+        sent.append(text)
+        return 100 + len(sent)
+
+    import telegram_assistant.modules.agent.module as agent_module
+    monkeypatch.setattr(agent_module._bot_sender, "send_text", fake_send)
+    llm = ScriptedLLM("CLARIFY: Welcher Bon?", "CLARIFY: Sicher?", "ANSWER: 23,40 €")
+    app = _app(tmp_path, tg, llm, http)
+    await app.start({"agent": {
+        "enabled": True, "debounce_s": 0.01, "last_n": 5, "default_system_prompt": "",
+        "bot_token_env": "AGENT_BOT_TOKEN", "target_chat_id": 7777, "markers": {},
+    }})
+    await app.inject_draft_update(DraftUpdate(CHAT, "/agent wie viel?"))
+    [agent] = app._modules
+
+    async def question_posted(n: int) -> None:
+        # Posted and waiting for the reply.
+        await _until(lambda: len(sent) == n and bool(agent._active))
+
+    await question_posted(1)
+    assert fenced_json(llm.calls[0])["messages"][1]["attachment"]["description"] == SHOWN
+
+    # Still on: the second call shows it again, from the cache.
+    await app.inject_outgoing(OutgoingMessage(
+        make_message(123, "me", "der von heute", message_id=200, outgoing=True)))
+    await question_posted(2)
+    assert fenced_json(llm.calls[1])["messages"][1]["attachment"]["description"] == SHOWN
+
+    app._image_state.set("enabled", str(CHAT), False)
+    await app.inject_outgoing(OutgoingMessage(
+        make_message(123, "me", "ja", message_id=201, outgoing=True)))
+    await _until(lambda: len(sent) == 3)
+    assert DESCRIPTION not in llm.calls[2]
+    assert fenced_json(llm.calls[2])["messages"][1]["attachment"]["description"] == "photo"
+    assert len(gemini.calls) == 1 and tg.downloads == [(CHAT, 2)]
+    await app.stop()
+
+
+async def test_meme_variants_after_switch_off_have_no_description(
+    tmp_path, tg, http, gemini, monkeypatch,
+):
+    """"Nochmal", "Anderes Template" and a correction reuse the stored
+    history. It is stored raw, so after switching the chat off none of them
+    sends a description again."""
+    monkeypatch.setenv("AGENT_BOT_TOKEN", "123:abc")
+    api = FakeBotApi()
+    monkeypatch.setattr(SettingsMenuModule, "_api_override", lambda _h, _t: api)
+    monkeypatch.setattr(MemeModule, "_api_override", lambda _h, _t: api)
+    photos: list[dict] = []
+
+    async def fake_send_photo(http_, token, *, chat_id, photo, caption=None, reply_markup=None):
+        photos.append({"message_id": 900 + len(photos), "reply_markup": reply_markup})
+        return photos[-1]["message_id"]
+
+    async def fake_send_text(http_, token, *, chat_id, text, parse_mode=None):
+        return 1
+
+    import telegram_assistant.modules.meme.module as meme_module
+    monkeypatch.setattr(meme_module._bot_sender, "send_photo", fake_send_photo)
+    monkeypatch.setattr(meme_module._bot_sender, "send_text", fake_send_text)
+    llm = RecordingLLM('{"kind":"template","template_id":"drake","lines":["Montag","Freitag"]}')
+
+    def button(row: int, col: int) -> dict:
+        data = photos[-1]["reply_markup"]["inline_keyboard"][row][col]["callback_data"]
+        return callback(data, message_id=photos[-1]["message_id"])["callback_query"]
+
+    with aioresponses(passthrough_unmatched=False) as m:
+        m.get("https://api.memegen.link/templates/", payload=[
+            {"id": "drake", "name": "Drake", "lines": 2, "example": {"text": ["no", "yes"]}}
+        ])
+        m.get(re.compile(r"^https://api\.memegen\.link/images/drake/.*$"),
+              body=b"\x89PNG\r\n\x1a\nfake", content_type="image/png", repeat=True)
+        app = _app(tmp_path, tg, llm, http)
+        await app.start({
+            "agent": {"enabled": False, "bot_token_env": "AGENT_BOT_TOKEN", "target_chat_id": OWNER},
+            "settings_menu": {"enabled": True},
+            "meme": {"enabled": True, "debounce_s": 0.01, "markers": {}},
+        })
+        [meme] = [mod for mod in app._modules if isinstance(mod, MemeModule)]
+        await app.inject_draft_update(DraftUpdate(CHAT, "/meme"))
+        await _until(lambda: len(photos) == 1)
+        assert SHOWN in fenced(llm.calls[0])
+        # Still on: a variant shows the description again (cache, no new request).
+        assert await meme.on_bot_callback(button(1, 0))
+        await _until(lambda: len(photos) == 2)
+        assert SHOWN in fenced(llm.calls[1]) and len(gemini.calls) == 1
+
+        app._image_state.set("enabled", str(CHAT), False)
+        for step, trigger in enumerate([
+            lambda: meme.on_bot_callback(button(1, 0)),          # Nochmal
+            lambda: meme.on_bot_callback(button(1, 1)),          # Anderes Template
+            lambda: meme.on_bot_message({                        # correction by reply
+                "message_id": 800, "from": {"id": OWNER}, "chat": {"id": OWNER, "type": "private"},
+                "text": "Text oben weg.",
+                "reply_to_message": {"message_id": photos[-1]["message_id"],
+                                     "reply_markup": photos[-1]["reply_markup"]},
+            }),
+        ]):
+            assert await trigger()
+            await _until(lambda expected=3 + step: len(photos) == expected)
+            assert DESCRIPTION not in llm.calls[-1]
+            assert "[attachment: photo]" in fenced(llm.calls[-1]) or '"photo"' in fenced(llm.calls[-1])
+        assert len(llm.calls) == 5 and len(gemini.calls) == 1
+        await app.stop()
+
+
+async def test_switching_off_in_the_menu_stops_the_running_description(
+    tmp_path, tg, http, gemini, api,
+):
+    """Tapping "Bildbeschreibungen" off while a draft waits for a description:
+    the request is cancelled, the draft goes on with the placeholder."""
+    gemini.gate = asyncio.Event()      # the request to Gemini hangs
+    llm = RecordingLLM("ok")
+    app = _app(tmp_path, tg, llm, http)
+    await app.start(MENU)
+    await app.inject_draft_update(DraftUpdate(CHAT, "/draft"))
+    await _until(lambda: gemini.running == 1)
+    api.push(users_shared(CHAT, "Alice"))
+    await api.wait_for("sendMessage")
+    api.push(callback(f"t:{CHAT}:image_descriptions.enabled"))
+    [ans] = await api.wait_for("answerCallbackQuery")
+    assert ans["text"] == "Bildbeschreibungen: aus"
+    await _until(lambda: gemini.running == 0 and len(llm.calls) == 1)
+    assert "hier der Bon [attachment: photo]" in llm.calls[0]
+    assert app._image_describer._jobs == {} and app._image_describer._cache.count() == 0
+    await app.stop()
