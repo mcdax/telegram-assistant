@@ -212,7 +212,7 @@ Set `LOG_LEVEL=DEBUG` in `.env` and restart. You'll see every event traced throu
 Enable `[modules.youtube_summary]` and provide `GEMINI_API_KEY` in the environment
 (or configure `api_key_env`). Uses Google's native Gemini video API, with the
 public YouTube URL as video input, not an OpenAI-compatible text endpoint.
-Model and request timeout are configurable; default model: `gemini-3.8-flash`.
+Model and request timeout are configurable; default model: `gemini-helium`.
 
 Type **without sending** in the source chat's input field:
 

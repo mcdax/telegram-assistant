@@ -21,7 +21,7 @@ from tests.fakes.telegram import FakeTelegramClient, make_message
 
 URL = 'https://www.youtube.com/watch?v=iw9SZgyahqg'
 URL2 = 'https://www.youtube.com/watch?v=abcdefghijk'
-ENDPOINT = API_BASE + '/gemini-3.8-flash:generateContent'
+ENDPOINT = API_BASE + '/gemini-helium:generateContent'
 
 
 @pytest.mark.parametrize('url', [
@@ -61,7 +61,7 @@ async def http():
 async def test_native_video_request(http):
     with aioresponses() as mock:
         mock.post(ENDPOINT, payload=answer())
-        text = await summarize(http, api_key='secret', model='gemini-3.8-flash', url=URL, question='Kosten?')
+        text = await summarize(http, api_key='secret', model='gemini-helium', url=URL, question='Kosten?')
         request = next(iter(mock.requests.values()))[0].kwargs
         assert request['headers']['x-goog-api-key'] == 'secret'
         assert request['json']['contents'][0]['parts'] == [
@@ -75,7 +75,7 @@ async def test_api_errors_hide_response_secrets(http, status):
     with aioresponses() as mock:
         mock.post(ENDPOINT, status=status, payload={'error': {'message': 'secret-token'}})
         with pytest.raises(SummaryError) as exc:
-            await summarize(http, api_key='secret-token', model='gemini-3.8-flash', url=URL)
+            await summarize(http, api_key='secret-token', model='gemini-helium', url=URL)
         assert str(status) in str(exc.value)
         assert 'secret-token' not in str(exc.value)
 
@@ -89,7 +89,7 @@ async def test_unusable_responses_fail_closed(http, payload):
     with aioresponses() as mock:
         mock.post(ENDPOINT, payload=payload)
         with pytest.raises(SummaryError):
-            await summarize(http, api_key='secret', model='gemini-3.8-flash', url=URL)
+            await summarize(http, api_key='secret', model='gemini-helium', url=URL)
 
 
 class Services:

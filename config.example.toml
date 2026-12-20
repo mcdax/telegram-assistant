@@ -337,7 +337,7 @@ meme = "/meme"
 [modules.youtube_summary]
 enabled = false
 api_key_env = "GEMINI_API_KEY"
-model = "gemini-3.8-flash"
+model = "gemini-helium"
 debounce_s = 3
 cooldown_s = 30
 timeout_s = 180

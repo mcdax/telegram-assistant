@@ -72,7 +72,7 @@ class YoutubeSummaryModule:
                 or os.environ.get(poll_token_env, '') != token):
             raise ValueError('youtube_summary requires settings_menu with the same bot token and owner')
         self._api = BotApi(ctx.http, token)
-        self._model = str(cfg.get('model') or 'gemini-3.8-flash')
+        self._model = str(cfg.get('model') or 'gemini-helium')
         self._instruction = str(cfg.get('instruction') or '')
         self._debounce_s = float(cfg.get('debounce_s', 3))
         self._cooldown_s = float(cfg.get('cooldown_s', 30))

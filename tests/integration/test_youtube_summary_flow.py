@@ -40,7 +40,7 @@ async def test_draft_preview_and_owner_send_via_existing_poller(setup):
     app, tg, api = setup
     tg.seed_history(42, [make_message(42, 'alice', 'https://youtu.be/iw9SZgyahqg')])
     with aioresponses() as mock:
-        mock.post(API_BASE + '/gemini-3.8-flash:generateContent', payload={
+        mock.post(API_BASE + '/gemini-helium:generateContent', payload={
             'candidates': [{'finishReason': 'STOP', 'content': {'parts': [{'text': json.dumps({
                 'available': True, 'summary': 'Laut Video: theoretischer Fortschritt, keine praktische Beschleunigung.',
             })}]}}],
