@@ -14,13 +14,15 @@ class FakeGemini:
     def __init__(self, text: str = "Ein Hund auf einer Wiese.") -> None:
         self.text = text
         self.calls: list[dict] = []
+        self.prompts: list[str] = []
         self.gate: asyncio.Event | None = None
         self.error: Exception | None = None
         self.running = 0
         self.max_running = 0
 
-    async def __call__(self, http, *, api_key, model, data, mime_type, timeout_s) -> str:
+    async def __call__(self, http, *, api_key, model, data, mime_type, timeout_s, prompt) -> str:
         self.calls.append({"api_key": api_key, "model": model, "data": data, "mime_type": mime_type})
+        self.prompts.append(prompt)
         self.running += 1
         self.max_running = max(self.max_running, self.running)
         try:

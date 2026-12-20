@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from telegram_assistant.events import Attachment, Message
+from telegram_assistant.telegram_client import MediaChangedError
 
 
 @dataclass
@@ -35,6 +36,10 @@ class FakeTelegramClient:
     downloads: list[tuple[int, int]] = field(default_factory=list)  # (chat_id, message_id)
     download_dirs: list[Path] = field(default_factory=list)
     download_error: Exception | None = None
+    # What a message carries *now*, if different from what the history showed
+    # (attachment replaced by an edit; None = message deleted). Checked like
+    # the real client does when ``expected`` is passed to download_media.
+    current_attachments: dict[int, Attachment | None] = field(default_factory=dict)
 
     async def send_message(
         self,
@@ -54,11 +59,25 @@ class FakeTelegramClient:
     async def fetch_history(self, chat_id: int, n: int) -> list[Message]:
         return list(self.history.get(chat_id, []))[-n:]
 
-    async def download_media(self, message_id: int, chat_id: int, dest_dir: Path) -> Path:
-        self.downloads.append((chat_id, message_id))
+    async def download_media(
+        self,
+        message_id: int,
+        chat_id: int,
+        dest_dir: Path,
+        *,
+        expected: Attachment | None = None,
+        max_bytes: int | None = None,
+    ) -> Path:
         self.download_dirs.append(dest_dir)
         if self.download_error is not None:
             raise self.download_error
+        if message_id in self.current_attachments:
+            current = self.current_attachments[message_id]
+            if expected is not None and current != expected:
+                raise MediaChangedError("attachment was replaced")
+            if current is not None and max_bytes is not None and (current.size or 0) > max_bytes:
+                raise MediaChangedError("media too large")
+        self.downloads.append((chat_id, message_id))
         p = dest_dir / f"msg-{message_id}.bin"
         p.write_bytes(self.media.get(message_id, b"fake-media"))
         return p
@@ -87,6 +106,7 @@ def make_photo_message(
     text: str = "",
     media_id: str | None = None,
     outgoing: bool = False,
+    size: int | None = None,
 ) -> Message:
     """A photo message as telethon_client builds it (describable image)."""
     return make_message(
@@ -95,7 +115,7 @@ def make_photo_message(
         attachment=Attachment(
             type="photo", description="photo", url=None,
             media_id=media_id if media_id is not None else f"photo:{message_id}",
-            image=True,
+            image=True, size=size,
         ),
     )
 

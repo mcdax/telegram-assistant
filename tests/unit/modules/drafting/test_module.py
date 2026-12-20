@@ -383,10 +383,9 @@ async def test_outgoing_clears_user_drafting(tmp_path: Path):
 async def test_openai_drafter_is_used_when_configured(tmp_path: Path, monkeypatch):
     """When [modules.drafting.openai] is fully set, the OpenAI drafter is
     built and its output reaches the draft slot instead of the default path."""
-    import json
-
     from telegram_assistant.modules.drafting.openai_drafter import OpenAIDrafter
     from tests.fakes.llm import fake_llm
+    from tests.fakes.prompts import fenced_json
 
     monkeypatch.setenv("TEST_OPENAI_KEY", "sk-abc")
 
@@ -428,9 +427,9 @@ async def test_openai_drafter_is_used_when_configured(tmp_path: Path, monkeypatc
 
     assert tg.drafts[1] == "OPENAI OUTPUT"
     assert captured["system_prompt"] == ""  # no system-role message
-    # User text = instruction line, blank line, then JSON payload.
+    # User text = instruction line, blank line, then the fenced JSON payload.
     assert captured["user_text"].startswith("be concise\n\n")
-    payload = json.loads(captured["user_text"].split("\n\n", 1)[1])
+    payload = fenced_json(captured["user_text"])
     assert payload["chat_id"] == 1
     assert [m["is_me"] for m in payload["messages"]] == [False]
     await ctx.http.close()

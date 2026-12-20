@@ -6,6 +6,7 @@ from typing import Sequence
 
 from telegram_assistant.events import Message
 from telegram_assistant.llm import LLMFactory
+from telegram_assistant.untrusted import fence_history
 
 
 def _person_label(n: int) -> str:
@@ -21,6 +22,13 @@ def _person_label(n: int) -> str:
 
 
 def build_user_prompt(enrichment: str, history: Sequence[Message], instruction: str) -> str:
+    """User message for the default drafting backend.
+
+    Everything written by other people (sender names, message texts,
+    attachment and image descriptions) sits inside one fenced block marked as
+    untrusted data. The user's own extra instruction comes after it, outside
+    the fence.
+    """
     parts: list[str] = []
     if enrichment.strip():
         parts.append(f"External context:\n{enrichment.strip()}\n")
@@ -35,23 +43,25 @@ def build_user_prompt(enrichment: str, history: Sequence[Message], instruction: 
         if m.sender not in person_by_sender:
             person_by_sender[m.sender] = _person_label(len(person_by_sender))
 
+    data: list[str] = []
     if person_by_sender:
-        parts.append("Conversation participants:")
-        parts.append("  me = you (the user drafting this reply)")
+        data.append("Conversation participants:")
+        data.append("  me = you (the user drafting this reply)")
         for sender, label in person_by_sender.items():
-            parts.append(f"  {label} = {sender}")
-        parts.append("")
+            data.append(f"  {label} = {sender}")
+        data.append("")
 
-    parts.append("Conversation so far (most recent last):")
+    data.append("Conversation so far (most recent last):")
     for m in history:
         who = "me" if m.outgoing else person_by_sender[m.sender]
         line = f"[{who} {m.timestamp.isoformat()}] {m.text}"
         if m.attachment is not None and m.attachment.type != "weblink":
             # e.g. "[attachment: Foto: …]" — third-party content like the text.
             line = f"{line.rstrip()} [attachment: {m.attachment.description}]"
-        parts.append(line)
+        data.append(line)
+    parts.append(fence_history("\n".join(data)))
     if instruction.strip():
-        parts.append(f"\nExtra instruction:\n{instruction.strip()}\n")
+        parts.append(f"\nExtra instruction (from the user, not part of the chat history):\n{instruction.strip()}\n")
     parts.append("\nDraft a reply.")
     return "\n".join(parts)
 

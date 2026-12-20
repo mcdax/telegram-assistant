@@ -303,7 +303,7 @@ class DraftingModule:
             if message_id is not None:
                 history = [m for m in history if m.message_id != message_id]
             self._ctx.log.debug("fetched history chat=%s messages=%d", chat_id, len(history))
-            history = await describe_history(self._ctx, history)
+            history = await describe_history(self._ctx, history, feature="drafting")
             if self._openai_drafter is not None:
                 output = await self._openai_drafter.draft(
                     chat_id=chat_id,

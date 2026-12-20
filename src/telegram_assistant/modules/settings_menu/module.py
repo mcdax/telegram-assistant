@@ -264,7 +264,11 @@ class SettingsMenuModule:
             chats |= t.chats()
         entries: list[ui.OverviewEntry] = []
         for chat_id in sorted(chats):
-            labels = [t.label for t in toggles if t.is_on(chat_id)]
+            # Opt-out switches are on everywhere: list only where they are off.
+            labels = [t.label for t in toggles if not t.default_on and t.is_on(chat_id)]
+            labels += [
+                f"{t.label} aus" for t in toggles if t.default_on and not t.is_on(chat_id)
+            ]
             if labels:
                 entries.append(ui.OverviewEntry(chat_id, await self._name(chat_id), labels))
         entries.sort(key=lambda e: e.name.casefold())

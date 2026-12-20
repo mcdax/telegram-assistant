@@ -30,6 +30,7 @@ _ORDER = (
     "correcting.auto_fix_sent",
     "drafting.auto_draft",
     "media_reply.auto_media",
+    "image_descriptions.enabled",
 )
 
 # Overview lines/buttons beyond this are summarised (inline keyboards cap

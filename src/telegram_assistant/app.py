@@ -23,6 +23,7 @@ from typing import Any
 
 import aiohttp
 
+from . import image_descriptions as _images
 from .event_bus import EventBus
 from .events import DraftUpdate, IncomingMessage, MessageEdited, OutgoingMessage
 from .image_descriptions import ImageDescriber
@@ -57,9 +58,11 @@ class App:
         self._loop_protect = LoopProtection()
         self._modules: list[Module] = []
         self._modules_cfg: dict[str, dict[str, Any]] = {}
-        # Raw [image_descriptions] config. None (the default, used by tests)
-        # keeps the service off; __main__ passes the table ({} = defaults).
+        # Raw [image_descriptions] config. Opt-in: the service only starts
+        # with ``enabled = true`` in it; None/{} keep it off.
         self._image_cfg = image_descriptions
+        # Per-chat opt-out, written by the settings menu.
+        self._image_state = self._state.for_module(_images.STATE_MODULE)
         self._state_dir = state_path.parent
         self._image_describer: ImageDescriber | None = None
 
@@ -69,6 +72,7 @@ class App:
             # Uses the unwrapped client: it only downloads media.
             self._image_describer = ImageDescriber.create(
                 self._image_cfg, tg=self._tg, http=self._http, data_dir=self._state_dir,
+                chat_enabled=lambda chat_id: _images.chat_enabled(self._image_state, chat_id),
             )
         services = _Services(self)
 
@@ -205,6 +209,9 @@ class _Services:
         for m in self._app._modules:
             if hasattr(m, "toggles"):
                 out.extend(m.toggles())
+        if self._app._image_describer is not None:
+            # Only while the service runs: nothing to switch off otherwise.
+            out.append(_images.chat_toggle(self._app._image_state))
         return out
 
     def module_config(self, name: str) -> dict[str, Any]:

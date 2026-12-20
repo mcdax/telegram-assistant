@@ -13,6 +13,11 @@ JSON payload) rather than sent as a ``system`` role message, so the
 whole prompt is visible in one place when browsing provider logs and
 there is no reliance on the endpoint honouring system-role semantics.
 
+Prompt layout (``compose_user_content``): configured instruction, then the
+chat history JSON fenced off as untrusted data, then the user's per-request
+instruction on its own, outside the fence. Chat history, including image
+descriptions, is never an instruction.
+
 Config lives under ``[modules.drafting.openai]`` — see
 ``load_openai_config`` for the validation rules.
 """
@@ -29,6 +34,7 @@ from pydantic_ai.providers.openai import OpenAIProvider
 
 from telegram_assistant.events import Attachment, Message
 from telegram_assistant.llm import LLMFactory
+from telegram_assistant.untrusted import fence_history
 
 
 log = logging.getLogger(__name__)
@@ -119,6 +125,29 @@ def build_payload(
     }
 
 
+USER_INSTRUCTION_HEADER = (
+    "Instruction from the user (trusted; given separately from the chat history above):"
+)
+
+
+def compose_user_content(*, system_instruction: str, payload: dict[str, Any]) -> str:
+    """The single user message: rules, fenced history, user instruction.
+
+    ``payload`` is a ``build_payload`` result. Its ``instruction`` is taken
+    out of the JSON and placed after the fenced block, so data from the chat
+    and the user's request can never be confused with each other.
+    """
+    data = dict(payload)
+    instruction = str(data.pop("instruction", None) or "").strip()
+    parts: list[str] = []
+    if system_instruction.strip():
+        parts.append(system_instruction.strip())
+    parts.append(fence_history(json.dumps(data, ensure_ascii=False, indent=2, default=str)))
+    if instruction:
+        parts.append(f"{USER_INSTRUCTION_HEADER}\n{instruction}")
+    return "\n\n".join(parts)
+
+
 class OpenAIDrafter:
     """Light wrapper: feeds ``build_payload`` JSON through an ``LLMFactory``.
 
@@ -157,15 +186,13 @@ class OpenAIDrafter:
             history=history,
             instruction=instruction,
         )
-        json_content = json.dumps(payload, ensure_ascii=False, indent=2, default=str)
         # Prepend the configured instruction to the user message rather than
         # sending it as a separate system-role message. Keeps the whole prompt
         # visible in one place and avoids surprises with endpoints that treat
         # the system role differently.
-        if self._instruction.strip():
-            user_content = f"{self._instruction.strip()}\n\n{json_content}"
-        else:
-            user_content = json_content
+        user_content = compose_user_content(
+            system_instruction=self._instruction, payload=payload,
+        )
         log.debug(
             "openai drafter request payload_len=%d history=%d instruction_len=%d",
             len(user_content), len(payload["messages"]), len(self._instruction),

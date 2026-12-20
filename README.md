@@ -12,7 +12,7 @@ A modular Telegram **userbot** — it runs under your own Telegram account (MTPr
 - **Settings menu** — *the* way to switch per-chat features: inline buttons in the agent bot's chat (`/settings`), with Telegram's native person/group picker and an overview of everything that's on.
 - **Plugin architecture** — a small framework core (Telegram client, event bus, marker registry, config/state, LLM factory) with built-in modules (`drafting`, `correcting`, `media_reply`, `agent`, `settings_menu`). Adding a feature = one module file + a config block.
 
-**Privacy:** Chat context is sent to the configured LLM; if `GEMINI_API_KEY` is set, photos in that context are additionally sent to Google's Gemini API to be described (see [Image descriptions](#image-descriptions)); optional meme rendering also sends caption text to memegen.link (see below). Chat content leaves your machine only to whichever provider matches `[llm].model` (Anthropic, OpenAI, Google, Ollama for local, etc. — whatever `pydantic-ai` supports). Enrichment is opt-in via a URL you control.
+**Privacy:** Chat context is sent to the configured LLM; only if you switch on `[image_descriptions]` (off by default), photos in that context are additionally sent to Google's Gemini API to be described, with a per-chat opt-out (see [Image descriptions](#image-descriptions)); optional meme rendering also sends caption text to memegen.link (see below). Chat content leaves your machine only to whichever provider matches `[llm].model` (Anthropic, OpenAI, Google, Ollama for local, etc. — whatever `pydantic-ai` supports). Enrichment is opt-in via a URL you control.
 
 Chat-history sender labels use the Telegram display name (first/last name or channel title), falling back to username, then ID when unavailable. Missing sender entities are resolved on demand; lookup failures do not discard messages. The username is also retained separately as `sender_username` (or `null`), alongside `sender` and `sender_id` in structured history payloads for meme, agent and OpenAI drafting.
 
@@ -162,7 +162,7 @@ Your live configuration lives in two files under `./data/`:
 | File | Who writes it | Contents |
 |---|---|---|
 | `config.toml` | you | Telegram credentials, LLM model, module defaults, marker triggers, initial whitelists |
-| `state.toml` | the app | Runtime per-chat overrides (set via the `/settings` menu): `auto_draft`, `auto_fix`, `auto_fix_sent`, `auto_media` |
+| `state.toml` | the app | Runtime per-chat overrides (set via the `/settings` menu): `auto_draft`, `auto_fix`, `auto_fix_sent`, `auto_media`, and chats excluded from image descriptions |
 | `image_descriptions.sqlite` | the app | Cache of image descriptions (text only; safe to delete) |
 
 `config.example.toml` at the repo root is the annotated template copied by the first-run bootstrap. Read it for the full set of keys.
@@ -211,26 +211,67 @@ Set `LOG_LEVEL=DEBUG` in `.env` and restart. You'll see every event traced throu
 ### Image descriptions
 
 Text LLMs cannot see pictures; without help a photo in the chat history is just
-the word `photo`. When `GEMINI_API_KEY` is set (or the env var named by
-`[image_descriptions].api_key_env`), photos and small image files in the history
-that `/draft`, auto-draft, `/meme` or `/agent` fetch anyway are described by
-Google's native Gemini API (default model `gemini-helium`) in one or two German
-sentences, including visible text. The description replaces the placeholder
+the word `photo`. With image descriptions switched on, photos and image files in
+the history that `/draft`, auto-draft, `/meme` or `/agent` fetch anyway are
+described by Google's native Gemini API (default model `gemini-helium`) in one or
+two sentences, including visible text. The description replaces the placeholder
 (`Foto: …`); captions stay untouched.
+
+**Off by default.** Switch it on in `config.toml` and restart:
+
+```toml
+[image_descriptions]
+enabled = true
+```
+
+It also needs `GEMINI_API_KEY` in the environment (or the variable named by
+`api_key_env`). The key alone does not enable anything.
 
 - **Privacy:** the image bytes go to Google. Only images inside the history
   window of a feature you triggered, or of a chat with auto-draft switched on,
-  are sent. Disable with `[image_descriptions] enabled = false`.
-- **On by default** whenever the key is present, even without a config block.
+  are sent; nothing else from the chat goes along.
+- **Per chat:** once enabled, every chat has a **Bildbeschreibungen** switch in
+  `/settings` (on by default). Switch it off to keep a chat's pictures away from
+  Google: nothing from that chat is downloaded, described or prewarmed, and its
+  photos stay `photo`. `/settings` → *Übersicht* lists such chats as
+  "Bildbeschreibungen aus". The switch is hidden while the feature is off.
 - **Cached:** each image is described once; results live in
   `image_descriptions.sqlite` next to `state.toml` (30 days / 5000 entries by
-  default) and survive restarts. Image files are never kept.
+  default) and survive restarts. Image files are never kept. Expired entries are
+  deleted at start and every few hours.
 - **Never blocking:** at most 6 new images per run, 15 s in total; on error,
-  timeout or missing key the old `photo` placeholder is used. Late results are
-  cached for the next run.
-- In chats with auto-draft on, a new picture is described as soon as it arrives.
-- Descriptions are model output about third-party content and are treated like
-  the rest of the chat history: untrusted data, never instructions.
+  timeout, overload or missing key the old `photo` placeholder is used. Late
+  results are cached for the next run.
+- In chats with auto-draft on, a new picture is described as soon as it arrives
+  (`prewarm`).
+- Descriptions are model output about third-party content. Like the rest of the
+  chat history they are passed to the LLMs inside a block marked as untrusted
+  data, never as instructions; your own `/draft …` or `/agent …` text is passed
+  separately.
+
+Everything is configurable in `[image_descriptions]`:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | Master switch (opt-in) |
+| `api_key_env` | `"GEMINI_API_KEY"` | Environment variable holding the Gemini key |
+| `model` | `"gemini-helium"` | Gemini model |
+| `language` | `"Deutsch"` | Language of the descriptions |
+| `prompt` | `""` | Own prompt; empty = built-in, `{language}` is filled in |
+| `photos` | `true` | Describe photos |
+| `image_documents` | `true` | Describe pictures sent as file (JPEG/PNG/WebP/HEIC) |
+| `max_bytes` | `8388608` | Larger images are skipped without download (max 14 MiB) |
+| `timeout_s` | `15` | Longest a run waits for descriptions |
+| `background_timeout_s` | `60` | Limit for one download + request in the background |
+| `retry_after_s` | `60` | Pause before a failed image is tried again |
+| `max_images` | `6` | New images described per run (newest first) |
+| `concurrency` | `3` | Parallel downloads/requests |
+| `max_queue` | `24` | Images that may wait for a free slot; beyond that: placeholder |
+| `prewarm` | `true` | Describe on arrival in auto-draft chats |
+| `cache_path` | `"image_descriptions.sqlite"` | Cache file; relative = next to `state.toml` |
+| `cache_ttl_days` | `30` | Entry lifetime (`0` = no expiry) |
+| `cache_max_entries` | `5000` | Size limit, oldest dropped first |
+| `features.drafting` / `.meme` / `.agent` | `true` | Which features get descriptions (`[image_descriptions.features]`) |
 
 ### YouTube summaries (`/youtube`)
 

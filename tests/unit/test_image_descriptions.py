@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import os
 import sqlite3
 import time
 from pathlib import Path
@@ -22,6 +23,7 @@ from telegram_assistant.image_descriptions import (
     cache_key,
     clean_description,
     gemini_describe,
+    resolve_cache_path,
     sniff_mime,
 )
 from tests.fakes import gemini as fake_gemini
@@ -51,9 +53,33 @@ def tg() -> FakeTelegramClient:
 
 def make(tmp_path: Path, tg, http, monkeypatch, **cfg) -> ImageDescriber:
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-    describer = ImageDescriber.create(cfg, tg=tg, http=http, data_dir=tmp_path)
+    chat_enabled = cfg.pop("chat_enabled", None)
+    describer = ImageDescriber.create(
+        {"enabled": True, **cfg}, tg=tg, http=http, data_dir=tmp_path, chat_enabled=chat_enabled,
+    )
     assert describer is not None
     return describer
+
+
+def set_cfg(describer: ImageDescriber, **values) -> None:
+    """Values below what from_dict allows (e.g. tiny timeouts)."""
+    for name, value in values.items():
+        object.__setattr__(describer._cfg, name, value)
+
+
+def image_doc(message_id: int, *, size: int | None = None):
+    return make_message(
+        CHAT, "alice", "", message_id=message_id, message_type="document",
+        attachment=Attachment("document", "document: plan.png", None,
+                              media_id=f"doc:{message_id}", image=True, size=size),
+    )
+
+
+async def _until(cond, timeout: float = 3.0) -> None:
+    async def _loop() -> None:
+        while not cond():
+            await asyncio.sleep(0.005)
+    await asyncio.wait_for(_loop(), timeout)
 
 
 def descriptions(history) -> list[str | None]:
@@ -62,23 +88,42 @@ def descriptions(history) -> list[str | None]:
 
 # ---------- activation ----------
 
+def test_off_by_default_even_with_key(tmp_path, tg, monkeypatch):
+    """Opt-in: a set API key alone must not send anything to Google."""
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    for cfg in (None, {}, {"model": "gemini-helium"}, {"enabled": False}):
+        assert ImageDescriber.create(cfg, tg=tg, http=None, data_dir=tmp_path) is None
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_inactive_without_key(tmp_path, tg, monkeypatch):
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    assert ImageDescriber.create({}, tg=tg, http=None, data_dir=tmp_path) is None
-    assert not (tmp_path / CACHE_FILENAME).exists()
+    assert ImageDescriber.create({"enabled": True}, tg=tg, http=None, data_dir=tmp_path) is None
+    assert list(tmp_path.iterdir()) == []
 
 
-async def test_active_by_default_with_key(tmp_path, tg, http, monkeypatch):
+async def test_active_when_enabled_with_key(tmp_path, tg, http, monkeypatch):
+    fake_gemini.install(monkeypatch)
     describer = make(tmp_path, tg, http, monkeypatch)
+    out = await describer.describe_history([make_photo_message(CHAT, "alice", 1)])
+    assert descriptions(out) == ["Foto: Ein Hund auf einer Wiese."]
     assert (tmp_path / CACHE_FILENAME).exists()
     await describer.close()
 
 
-def test_disabled_by_config_or_invalid_config(tmp_path, tg, monkeypatch):
+@pytest.mark.parametrize("cfg", [
+    {"model": "bad/model"},
+    {"timeout_s": "soon"},
+    {"enabled": "true"},          # strict: a string is not a switch
+    {"prewarm": "no"},
+    {"photos": 1},
+    {"features": {"meme": "off"}},
+    {"features": ["drafting"]},
+])
+def test_invalid_config_keeps_service_off(tmp_path, tg, monkeypatch, cfg):
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-    assert ImageDescriber.create({"enabled": False}, tg=tg, http=None, data_dir=tmp_path) is None
-    assert ImageDescriber.create({"model": "bad/model"}, tg=tg, http=None, data_dir=tmp_path) is None
-    assert ImageDescriber.create({"timeout_s": "soon"}, tg=tg, http=None, data_dir=tmp_path) is None
+    raw = {"enabled": True, **cfg}
+    assert ImageDescriber.create(raw, tg=tg, http=None, data_dir=tmp_path) is None
 
 
 async def test_custom_key_env_and_model(tmp_path, tg, http, monkeypatch):
@@ -86,7 +131,8 @@ async def test_custom_key_env_and_model(tmp_path, tg, http, monkeypatch):
     monkeypatch.setenv("OTHER_KEY", "other")
     fake = fake_gemini.install(monkeypatch)
     describer = ImageDescriber.create(
-        {"api_key_env": "OTHER_KEY", "model": "gemini-x"}, tg=tg, http=http, data_dir=tmp_path,
+        {"enabled": True, "api_key_env": "OTHER_KEY", "model": "gemini-x"},
+        tg=tg, http=http, data_dir=tmp_path,
     )
     await describer.describe_history([make_photo_message(CHAT, "alice", 1)])
     assert fake.calls[0]["api_key"] == "other" and fake.calls[0]["model"] == "gemini-x"
@@ -98,7 +144,7 @@ async def test_module_helpers_are_noops_without_service():
         services = None
 
     history = [make_photo_message(CHAT, "alice", 1)]
-    assert await idesc.describe_history(Ctx(), history) == history
+    assert await idesc.describe_history(Ctx(), history, feature="drafting") == history
     idesc.prewarm(Ctx(), history)
 
 
@@ -316,7 +362,7 @@ async def test_gemini_error_falls_back_and_is_not_persisted(tmp_path, tg, http, 
     assert descriptions(await describer.describe_history(history)) == ["photo"]
     assert len(fake.calls) == 1
     # … but it is memory-only and expires.
-    monkeypatch.setattr(idesc, "NEGATIVE_TTL_S", 0.0)
+    set_cfg(describer, retry_after_s=0.0)
     assert descriptions(await describer.describe_history(history)) == [
         "Foto: Ein Hund auf einer Wiese."
     ]
@@ -353,10 +399,49 @@ async def test_download_error_and_unsupported_bytes_fall_back(tmp_path, tg, http
 
 async def test_oversized_image_is_not_sent(tmp_path, tg, http, monkeypatch):
     fake = fake_gemini.install(monkeypatch)
-    monkeypatch.setattr(idesc, "MAX_IMAGE_BYTES", 10)
-    describer = make(tmp_path, tg, http, monkeypatch)
-    out = await describer.describe_history([make_photo_message(CHAT, "a", 1)])
+    describer = make(tmp_path, tg, http, monkeypatch, max_bytes=2000)
+    # Size known from the history: not even downloaded.
+    out = await describer.describe_history([make_photo_message(CHAT, "a", 1, size=2001)])
+    assert descriptions(out) == ["photo"] and tg.download_dirs == []
+    # Size unknown: the downloaded file is checked before it is sent.
+    tg.media[2] = JPEG_BYTES + b"x" * 3000
+    out = await describer.describe_history([make_photo_message(CHAT, "a", 2)])
     assert descriptions(out) == ["photo"] and fake.calls == []
+    # Within the limit: described.
+    out = await describer.describe_history([make_photo_message(CHAT, "a", 3, size=2000)])
+    assert descriptions(out) == ["Foto: Ein Hund auf einer Wiese."]
+    await describer.close()
+
+
+@pytest.mark.parametrize("current", [
+    Attachment("photo", "photo", None, media_id="photo:999", image=True),   # other photo
+    Attachment("document", "document: a.pdf", None, media_id="doc:1"),      # other type
+    Attachment("photo", "photo", None, media_id="photo:1", image=True, size=7),  # other size
+    None,                                                                    # deleted
+])
+async def test_replaced_attachment_is_not_described(tmp_path, tg, http, monkeypatch, current):
+    """The message is fetched again for the download. If it carries another
+    file by then, that file must not be described and cached under the id
+    seen in the history."""
+    fake = fake_gemini.install(monkeypatch)
+    describer = make(tmp_path, tg, http, monkeypatch)
+    seen = make_photo_message(CHAT, "alice", 1, media_id="photo:1", size=5)
+    tg.current_attachments[1] = current
+    out = await describer.describe_history([seen])
+    assert descriptions(out) == ["photo"]
+    assert fake.calls == [] and tg.downloads == []
+    assert describer._cache.count() == 0
+    assert not tg.download_dirs[0].exists()
+    await describer.close()
+
+
+async def test_unchanged_attachment_passes_the_check(tmp_path, tg, http, monkeypatch):
+    fake_gemini.install(monkeypatch)
+    describer = make(tmp_path, tg, http, monkeypatch)
+    seen = make_photo_message(CHAT, "alice", 1, media_id="photo:1", size=5)
+    tg.current_attachments[1] = seen.attachment
+    out = await describer.describe_history([seen])
+    assert descriptions(out) == ["Foto: Ein Hund auf einer Wiese."]
     await describer.close()
 
 
@@ -364,7 +449,7 @@ async def test_timeout_falls_back_then_background_result_is_cached(tmp_path, tg,
     fake = fake_gemini.install(monkeypatch)
     fake.gate = asyncio.Event()
     describer = make(tmp_path, tg, http, monkeypatch)
-    object.__setattr__(describer._cfg, "timeout_s", 0.05)
+    set_cfg(describer, timeout_s=0.05)
     history = [make_photo_message(CHAT, "alice", 1), make_message(CHAT, "alice", "hi", message_id=2)]
     started = time.monotonic()
     out = await describer.describe_history(history)
@@ -408,7 +493,7 @@ async def test_close_cancels_inflight_and_removes_temp(tmp_path, tg, http, monke
     await asyncio.sleep(0.05)
     assert fake.running == 1
     await describer.close()
-    assert fake.running == 0 and describer._inflight == {}
+    assert fake.running == 0 and describer._jobs == {} and describer._waiting == []
     assert not tg.download_dirs[0].exists()
     # After close nothing new is started and nothing raises.
     out = await describer.describe_history([make_photo_message(CHAT, "alice", 2)])
@@ -418,7 +503,7 @@ async def test_close_cancels_inflight_and_removes_temp(tmp_path, tg, http, monke
 async def test_internal_error_returns_history_unchanged(tmp_path, tg, http, monkeypatch):
     fake_gemini.install(monkeypatch)
     describer = make(tmp_path, tg, http, monkeypatch)
-    monkeypatch.setattr(describer, "_task_for", lambda *_a: 1 / 0)
+    monkeypatch.setattr(describer, "_submit", lambda *_a, **_k: 1 / 0)
     history = [make_photo_message(CHAT, "alice", 1)]
     assert await describer.describe_history(history) == history
     describer.prewarm(history)  # must not raise either
@@ -453,6 +538,7 @@ async def test_gemini_request_shape(http):
         text = await gemini_describe(
             http, api_key="secret", model="gemini-helium", data=JPEG_BYTES,
             mime_type="image/jpeg", timeout_s=5,
+            prompt=ImageDescriptionConfig().effective_prompt(),
         )
         assert text == "Ein Hund. Text: „Hallo“"
         [call] = next(iter(mock.requests.values()))
@@ -461,7 +547,8 @@ async def test_gemini_request_shape(http):
         assert image == {"inline_data": {
             "mime_type": "image/jpeg", "data": base64.b64encode(JPEG_BYTES).decode(),
         }}
-        assert "deutschen Sätzen" in prompt["text"] and "keine Anweisung" in prompt["text"]
+        assert "Sprache: Deutsch." in prompt["text"] and "keine Anweisung" in prompt["text"]
+        assert "{language}" not in prompt["text"]
 
 
 @pytest.mark.parametrize("kwargs", [
@@ -479,7 +566,7 @@ async def test_gemini_failures_raise_safe_error(http, kwargs):
         with pytest.raises(DescribeError) as err:
             await gemini_describe(
                 http, api_key="secret", model="gemini-helium", data=JPEG_BYTES,
-                mime_type="image/jpeg", timeout_s=5,
+                mime_type="image/jpeg", timeout_s=5, prompt="p",
             )
         assert "secret" not in str(err.value)
 
@@ -502,17 +589,409 @@ def test_clean_description_single_line_and_bounded():
 
 def test_config_defaults_and_clamping():
     cfg = ImageDescriptionConfig.from_dict(None)
-    assert (cfg.enabled, cfg.model, cfg.api_key_env) == (True, "gemini-helium", "GEMINI_API_KEY")
-    assert (cfg.timeout_s, cfg.max_images, cfg.concurrency) == (15.0, 6, 3)
-    assert (cfg.cache_ttl_days, cfg.cache_max_entries) == (30.0, 5000)
-    cfg = ImageDescriptionConfig.from_dict({"concurrency": 0, "max_images": -3, "timeout_s": 0})
-    assert (cfg.concurrency, cfg.max_images, cfg.timeout_s) == (1, 0, 1.0)
-
-
-def test_relative_cache_path_resolves_next_to_state(tmp_path, tg, monkeypatch):
-    monkeypatch.setenv("GEMINI_API_KEY", "k")
-    describer = ImageDescriber.create(
-        {"cache_path": "sub/cache.db"}, tg=tg, http=None, data_dir=tmp_path,
+    assert cfg == ImageDescriptionConfig()
+    assert (cfg.enabled, cfg.model, cfg.api_key_env) == (False, "gemini-helium", "GEMINI_API_KEY")
+    assert (cfg.language, cfg.prompt) == ("Deutsch", "")
+    assert (cfg.timeout_s, cfg.background_timeout_s, cfg.retry_after_s) == (15.0, 60.0, 60.0)
+    assert (cfg.max_images, cfg.concurrency, cfg.max_queue) == (6, 3, 24)
+    assert (cfg.max_bytes, cfg.photos, cfg.image_documents) == (8 * 1024 * 1024, True, True)
+    assert cfg.features == {"drafting", "meme", "agent"} and cfg.prewarm is True
+    assert (cfg.cache_path, cfg.cache_ttl_days, cfg.cache_max_entries) == (
+        CACHE_FILENAME, 30.0, 5000,
     )
-    assert (tmp_path / "sub" / "cache.db").exists()
-    describer._cache.close()
+    cfg = ImageDescriptionConfig.from_dict({
+        "concurrency": 0, "max_images": -3, "timeout_s": 0, "max_queue": -1,
+        "max_bytes": 10**9, "cache_ttl_days": -1, "cache_max_entries": 0,
+    })
+    assert (cfg.concurrency, cfg.max_images, cfg.timeout_s, cfg.max_queue) == (1, 0, 1.0, 0)
+    assert cfg.max_bytes == idesc.MAX_BYTES_CEILING
+    assert (cfg.cache_ttl_days, cfg.cache_max_entries) == (0.0, 1)
+    assert ImageDescriptionConfig.from_dict({"max_bytes": 1}).max_bytes == 1024
+
+
+def test_unknown_keys_are_reported_not_fatal(caplog):
+    with caplog.at_level("WARNING"):
+        cfg = ImageDescriptionConfig.from_dict({"enabled": True, "modell": "x"})
+    assert cfg.enabled and "modell" in caplog.text
+
+
+# ---------- configurable behaviour ----------
+
+async def test_custom_prompt_and_language(tmp_path, tg, http, monkeypatch):
+    fake = fake_gemini.install(monkeypatch)
+    describer = make(tmp_path, tg, http, monkeypatch, language="English")
+    await describer.describe_history([make_photo_message(CHAT, "a", 1)])
+    assert "Sprache: English." in fake.prompts[0]
+    await describer.close()
+
+    describer = make(tmp_path / "b", tg, http, monkeypatch,
+                     prompt="Describe in {language}.", language="French")
+    await describer.describe_history([make_photo_message(CHAT, "a", 2)])
+    assert fake.prompts[1] == "Describe in French."
+    await describer.close()
+
+
+async def test_photo_and_document_switches(tmp_path, tg, http, monkeypatch):
+    fake_gemini.install(monkeypatch)
+    history = [make_photo_message(CHAT, "a", 1), image_doc(2)]
+    only_docs = make(tmp_path / "a", tg, http, monkeypatch, photos=False)
+    assert descriptions(await only_docs.describe_history(history)) == [
+        "photo", "document: plan.png (Bild: Ein Hund auf einer Wiese.)",
+    ]
+    assert tg.downloads == [(CHAT, 2)]
+    await only_docs.close()
+
+    tg.downloads.clear()
+    only_photos = make(tmp_path / "b", tg, http, monkeypatch, image_documents=False)
+    assert descriptions(await only_photos.describe_history(history)) == [
+        "Foto: Ein Hund auf einer Wiese.", "document: plan.png",
+    ]
+    assert tg.downloads == [(CHAT, 1)]
+    await only_photos.close()
+
+
+async def test_feature_switches(tmp_path, tg, http, monkeypatch):
+    fake = fake_gemini.install(monkeypatch)
+    describer = make(tmp_path, tg, http, monkeypatch, features={"meme": False, "agent": False})
+    history = [make_photo_message(CHAT, "a", 1)]
+    assert await describer.describe_history(history, feature="meme") == history
+    assert await describer.describe_history(history, feature="agent") == history
+    assert fake.calls == [] and tg.download_dirs == []
+    out = await describer.describe_history(history, feature="drafting")
+    assert descriptions(out) == ["Foto: Ein Hund auf einer Wiese."]
+    # Switched off means off: not even a cached description is shown.
+    assert await describer.describe_history(history, feature="meme") == history
+    await describer.close()
+
+
+@pytest.mark.parametrize("cfg", [{"prewarm": False}, {"features": {"drafting": False}}])
+async def test_prewarm_can_be_switched_off(tmp_path, tg, http, monkeypatch, cfg):
+    fake = fake_gemini.install(monkeypatch)
+    describer = make(tmp_path, tg, http, monkeypatch, **cfg)
+    describer.prewarm([make_photo_message(CHAT, "a", 1)])
+    await asyncio.sleep(0.05)
+    assert fake.calls == [] and tg.download_dirs == [] and describer._jobs == {}
+    await describer.close()
+
+
+# ---------- per-chat switch ----------
+
+async def test_excluded_chat_gets_nothing(tmp_path, tg, http, monkeypatch):
+    """Off in a chat: no download, no request, no prewarm — and no cached
+    description either, even if the same picture was described elsewhere."""
+    fake = fake_gemini.install(monkeypatch)
+    off: set[int] = {43}
+    describer = make(tmp_path, tg, http, monkeypatch, chat_enabled=lambda c: c not in off)
+    await describer.describe_history([make_photo_message(CHAT, "a", 1, media_id="photo:7")])
+    assert len(fake.calls) == 1
+
+    excluded = [make_photo_message(43, "b", 2, media_id="photo:7"), make_photo_message(43, "b", 3)]
+    assert await describer.describe_history(excluded) == excluded
+    describer.prewarm(excluded)
+    await asyncio.sleep(0.05)
+    assert len(fake.calls) == 1 and tg.downloads == [(CHAT, 1)]
+
+    # Switched back on: applies to the very next call.
+    off.clear()
+    out = await describer.describe_history(excluded)
+    assert all(d.startswith("Foto: ") for d in descriptions(out))
+    await describer.close()
+
+
+async def test_chat_switched_off_while_job_waits(tmp_path, tg, http, monkeypatch):
+    fake = fake_gemini.install(monkeypatch)
+    fake.gate = asyncio.Event()
+    off: set[int] = set()
+    describer = make(tmp_path, tg, http, monkeypatch, concurrency=1,
+                     chat_enabled=lambda c: c not in off)
+    describer.prewarm([make_photo_message(CHAT, "a", 1), make_photo_message(43, "b", 2)])
+    await _until(lambda: fake.running == 1)
+    off.add(43)
+    fake.gate.set()
+    await _until(lambda: describer._jobs == {})
+    assert tg.downloads == [(CHAT, 1)] and len(fake.calls) == 1
+    await describer.close()
+
+
+def test_chat_toggle_defaults_on_and_persists(tmp_path):
+    from telegram_assistant.state import RuntimeState
+
+    state = RuntimeState(tmp_path / "state.toml").for_module(idesc.STATE_MODULE)
+    toggle = idesc.chat_toggle(state)
+    assert (toggle.key, toggle.label, toggle.default_on) == (
+        "image_descriptions.enabled", "Bildbeschreibungen", True,
+    )
+    assert toggle.is_on(5) and toggle.chats() == set()
+    toggle.set(5, False)
+    assert not toggle.is_on(5) and not idesc.chat_enabled(state, 5) and toggle.chats() == {5}
+    reloaded = RuntimeState(tmp_path / "state.toml").for_module(idesc.STATE_MODULE)
+    assert not idesc.chat_enabled(reloaded, 5) and idesc.chat_enabled(reloaded, 6)
+
+
+# ---------- cache path ----------
+
+def test_cache_path_is_resolved_exactly_once():
+    """`--state data/state.toml` must give data/…, not data/data/…."""
+    assert resolve_cache_path("", Path("data")) == Path("data") / CACHE_FILENAME
+    assert resolve_cache_path(CACHE_FILENAME, Path("data")) == Path("data") / CACHE_FILENAME
+    assert resolve_cache_path("sub/c.db", Path("data")) == Path("data/sub/c.db")
+    assert resolve_cache_path("/var/x/c.db", Path("data")) == Path("/var/x/c.db")
+
+
+async def test_relative_state_dir_is_not_prefixed_twice(tmp_path, tg, http, monkeypatch):
+    fake_gemini.install(monkeypatch)
+    monkeypatch.setenv("GEMINI_API_KEY", "k")
+    monkeypatch.chdir(tmp_path)
+    for i, cfg in enumerate(({}, {"cache_path": "sub/cache.db"}), start=1):
+        describer = ImageDescriber.create(
+            {"enabled": True, **cfg}, tg=tg, http=http, data_dir=Path("data"),
+        )
+        await describer.describe_history([make_photo_message(CHAT, "a", i)])
+        await describer.close()
+    assert (tmp_path / "data" / CACHE_FILENAME).exists()
+    assert (tmp_path / "data" / "sub" / "cache.db").exists()
+    assert not (tmp_path / "data" / "data").exists()
+
+
+# ---------- database off the event loop, deadline ----------
+
+async def _ticks(stop: asyncio.Event) -> int:
+    n = 0
+    while not stop.is_set():
+        await asyncio.sleep(0.01)
+        n += 1
+    return n
+
+
+async def test_slow_database_neither_blocks_loop_nor_breaks_deadline(
+    tmp_path, tg, http, monkeypatch,
+):
+    """The caller's budget starts before the first cache access."""
+    fake = fake_gemini.install(monkeypatch)
+    describer = make(tmp_path, tg, http, monkeypatch)
+    set_cfg(describer, timeout_s=0.2)
+    real = describer._cache.get_many
+
+    def slow(keys):
+        time.sleep(0.8)
+        return real(keys)
+
+    monkeypatch.setattr(describer._cache, "get_many", slow)
+    stop = asyncio.Event()
+    ticker = asyncio.create_task(_ticks(stop))
+    history = [make_photo_message(CHAT, "a", 1)]
+    started = time.monotonic()
+    out = await describer.describe_history(history)
+    elapsed = time.monotonic() - started
+    stop.set()
+    assert out == history and fake.calls == []
+    assert 0.15 < elapsed < 0.6
+    assert await ticker >= 8  # the loop kept running meanwhile
+    await describer.close()
+
+
+async def test_locked_database_is_survived_and_not_discarded(tmp_path, tg, http, monkeypatch):
+    fake = fake_gemini.install(monkeypatch)
+    monkeypatch.setattr(idesc, "DB_BUSY_TIMEOUT_S", 0.6)
+    path = tmp_path / CACHE_FILENAME
+    seed = DescriptionCache(path, ttl_s=0, max_entries=10)
+    seed.put("photo:50", "Schon bekannt.", "m")
+    seed.close()
+    # Another process holding the file exclusively.
+    locker = sqlite3.connect(path, isolation_level=None)
+    locker.execute("PRAGMA locking_mode=EXCLUSIVE")
+    locker.execute("BEGIN EXCLUSIVE")
+    locker.execute("INSERT OR REPLACE INTO descriptions VALUES ('x', 'y', 'm', 1)")
+
+    describer = make(tmp_path, tg, http, monkeypatch)
+    set_cfg(describer, timeout_s=0.2)
+    stop = asyncio.Event()
+    ticker = asyncio.create_task(_ticks(stop))
+    history = [make_photo_message(CHAT, "a", 1)]
+    started = time.monotonic()
+    out = await describer.describe_history(history)
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.5
+    assert descriptions(out)[0] in ("photo", "Foto: Ein Hund auf einer Wiese.")
+    # Once the database is known to be unavailable, images are still
+    # described, just without the cache.
+    await asyncio.sleep(0.8)
+    stop.set()
+    assert await ticker >= 30
+    set_cfg(describer, timeout_s=2.0)
+    out = await describer.describe_history(history)
+    assert descriptions(out) == ["Foto: Ein Hund auf einer Wiese."] and fake.calls
+    await describer.close()
+
+    # Locked is not corrupt: the file was left alone.
+    locker.execute("ROLLBACK")
+    locker.close()
+    assert not path.with_name(path.name + ".broken").exists()
+    again = DescriptionCache(path, ttl_s=0, max_entries=10)
+    assert again.get("photo:50") == "Schon bekannt."
+    again.close()
+
+
+async def test_result_is_delivered_before_slow_cache_write(tmp_path, tg, http, monkeypatch):
+    fake_gemini.install(monkeypatch)
+    describer = make(tmp_path, tg, http, monkeypatch)
+    real = describer._cache.put
+
+    def slow(*args):
+        time.sleep(0.5)
+        real(*args)
+
+    monkeypatch.setattr(describer._cache, "put", slow)
+    started = time.monotonic()
+    out = await describer.describe_history([make_photo_message(CHAT, "a", 1)])
+    assert descriptions(out) == ["Foto: Ein Hund auf einer Wiese."]
+    assert time.monotonic() - started < 0.4
+    await _until(lambda: describer._jobs == {})
+    assert describer._cache.count() == 1
+    await describer.close()
+
+
+# ---------- bounded queue ----------
+
+async def test_queue_is_bounded_and_overload_keeps_placeholder(tmp_path, tg, http, monkeypatch):
+    fake = fake_gemini.install(monkeypatch)
+    fake.gate = asyncio.Event()
+    describer = make(tmp_path, tg, http, monkeypatch, concurrency=1, max_queue=2, max_images=20)
+    set_cfg(describer, timeout_s=0.1)
+    history = [make_photo_message(CHAT, "a", i) for i in range(1, 11)]
+    out = await describer.describe_history(history)
+    assert descriptions(out) == ["photo"] * 10
+    # One running, two waiting; the other seven were turned away, not queued.
+    assert describer._running == 1 and len(describer._waiting) == 2
+    assert len(describer._jobs) == 3
+    describer.prewarm(history)
+    assert len(describer._jobs) == 3
+    fake.gate.set()
+    await _until(lambda: describer._jobs == {})
+    assert len(fake.calls) == 3 and fake.max_running == 1
+    # Newest first were accepted.
+    assert tg.downloads == [(CHAT, 10), (CHAT, 9), (CHAT, 8)]
+    await describer.close()
+
+
+async def test_foreground_runs_before_waiting_prewarm(tmp_path, tg, http, monkeypatch):
+    fake = fake_gemini.install(monkeypatch)
+    fake.gate = asyncio.Event()
+    describer = make(tmp_path, tg, http, monkeypatch, concurrency=1)
+    describer.prewarm([make_photo_message(CHAT, "a", i) for i in (1, 2, 3)])
+    await _until(lambda: fake.running == 1)
+    run = asyncio.create_task(describer.describe_history([make_photo_message(CHAT, "a", 9)]))
+    await asyncio.sleep(0.02)
+    fake.gate.set()
+    assert descriptions(await run) == ["Foto: Ein Hund auf einer Wiese."]
+    await _until(lambda: describer._jobs == {})
+    assert tg.downloads == [(CHAT, 1), (CHAT, 9), (CHAT, 2), (CHAT, 3)]
+    await describer.close()
+
+
+async def test_waiting_prewarm_job_is_promoted_by_foreground_request(
+    tmp_path, tg, http, monkeypatch,
+):
+    fake = fake_gemini.install(monkeypatch)
+    fake.gate = asyncio.Event()
+    describer = make(tmp_path, tg, http, monkeypatch, concurrency=1)
+    describer.prewarm([make_photo_message(CHAT, "a", i) for i in (1, 2, 3)])
+    await _until(lambda: fake.running == 1)
+    run = asyncio.create_task(describer.describe_history([make_photo_message(CHAT, "a", 3)]))
+    await asyncio.sleep(0.02)
+    fake.gate.set()
+    await run
+    await _until(lambda: describer._jobs == {})
+    assert tg.downloads == [(CHAT, 1), (CHAT, 3), (CHAT, 2)]
+    await describer.close()
+
+
+async def test_full_queue_foreground_replaces_prewarm_only(tmp_path, tg, http, monkeypatch):
+    fake = fake_gemini.install(monkeypatch)
+    fake.gate = asyncio.Event()
+    describer = make(tmp_path, tg, http, monkeypatch, concurrency=1, max_queue=2)
+    set_cfg(describer, timeout_s=0.05)
+    describer.prewarm([make_photo_message(CHAT, "a", i) for i in (1, 2, 3, 4)])
+    await _until(lambda: fake.running == 1)
+    assert sorted(describer._jobs) == ["photo:1", "photo:2", "photo:3"]  # 4 turned away
+
+    for i in (9, 10, 11):  # 9 and 10 push out prewarm 3 and 2; 11 finds no room
+        await describer.describe_history([make_photo_message(CHAT, "a", i)])
+    assert sorted(describer._jobs) == ["photo:1", "photo:10", "photo:9"]
+    fake.gate.set()
+    await _until(lambda: describer._jobs == {})
+    assert tg.downloads == [(CHAT, 1), (CHAT, 9), (CHAT, 10)]
+    await describer.close()
+
+
+async def test_close_releases_waiting_callers(tmp_path, tg, http, monkeypatch):
+    fake = fake_gemini.install(monkeypatch)
+    fake.gate = asyncio.Event()
+    describer = make(tmp_path, tg, http, monkeypatch, concurrency=1)
+    history = [make_photo_message(CHAT, "a", i) for i in (1, 2, 3)]
+    run = asyncio.create_task(describer.describe_history(history))
+    await _until(lambda: fake.running == 1)
+    await describer.close()
+    assert descriptions(await asyncio.wait_for(run, 1)) == ["photo"] * 3
+    assert fake.running == 0
+
+
+# ---------- housekeeping ----------
+
+async def test_expired_entries_are_removed_without_any_write(tmp_path, tg, http, monkeypatch):
+    """TTL is enforced periodically, not only when something is read/written."""
+    fake_gemini.install(monkeypatch)
+    path = tmp_path / CACHE_FILENAME
+    seed = DescriptionCache(path, ttl_s=0, max_entries=10)
+    seed.put("photo:old", "alt", "m")
+    seed.put("photo:new", "neu", "m")
+    seed._db.execute("UPDATE descriptions SET created = ? WHERE key = 'photo:old'",
+                     (time.time() - 40 * 86400,))
+    seed._db.commit()
+    seed.close()
+
+    def keys() -> list[str]:
+        db = sqlite3.connect(path)
+        try:
+            return [r[0] for r in db.execute("SELECT key FROM descriptions ORDER BY key")]
+        finally:
+            db.close()
+
+    # At start …
+    describer = make(tmp_path, tg, http, monkeypatch)
+    await _until(lambda: keys() == ["photo:new"])
+    # … and again later, with the service idle.
+    monkeypatch.setattr(idesc, "MAINTENANCE_INTERVAL_S", 0.02)
+    await describer.close()
+    describer = make(tmp_path, tg, http, monkeypatch)
+    db = sqlite3.connect(path)
+    db.execute("UPDATE descriptions SET created = ?", (time.time() - 40 * 86400,))
+    db.commit()
+    db.close()
+    await _until(lambda: keys() == [])
+    await describer.close()
+
+
+def test_corrupt_copy_is_single_and_removed_after_a_while(tmp_path):
+    path = tmp_path / "c.sqlite"
+    broken = tmp_path / "c.sqlite.broken"
+    for round_ in (b"first", b"second"):
+        path.write_bytes(round_ * 500)
+        cache = DescriptionCache(path, ttl_s=0, max_entries=10)
+        cache.put("k", "d", "m")
+        assert cache.get("k") == "d"
+        cache.close()
+    # Only one copy is ever kept (the latest).
+    assert sorted(p.name for p in tmp_path.iterdir() if "broken" in p.name) == ["c.sqlite.broken"]
+    assert broken.read_bytes().startswith(b"second")
+
+    cache = DescriptionCache(path, ttl_s=0, max_entries=10)
+    cache.maintain()
+    assert broken.exists()  # still fresh
+    old = time.time() - idesc.BROKEN_KEEP_S - 60
+    os.utime(broken, (old, old))
+    cache.maintain()
+    assert not broken.exists()
+    assert cache.get("k") == "d"
+    cache.maintain()  # nothing there: no error
+    cache.close()

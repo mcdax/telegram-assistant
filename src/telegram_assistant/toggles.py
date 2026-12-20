@@ -24,6 +24,10 @@ class Toggle:
     set: Callable[[int, bool], None]
     # Every chat with an override or seed entry (on or off).
     chats: Callable[[], set[int]]
+    # True for switches that are on unless a chat turned them off (opt-out).
+    # The settings overview then lists the exceptions ("… aus") instead of
+    # every chat.
+    default_on: bool = False
 
     @property
     def key(self) -> str:

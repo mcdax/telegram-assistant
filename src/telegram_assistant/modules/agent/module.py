@@ -27,7 +27,6 @@ posted to Telegram.
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
@@ -41,6 +40,7 @@ from telegram_assistant.module import ModuleContext
 from telegram_assistant.modules.drafting.openai_drafter import (
     OpenAIDrafter,
     build_payload,
+    compose_user_content,
     load_openai_config,
 )
 from telegram_assistant.modules.settings_menu.ui import MENU_BUTTON_TEXTS
@@ -297,7 +297,7 @@ class AgentModule:
         self._cancel_active_session()
 
         history = await self._ctx.tg.fetch_history(chat_id, self._last_n)
-        history = await describe_history(self._ctx, history)
+        history = await describe_history(self._ctx, history, feature="agent")
 
         # First LLM call
         try:
@@ -462,10 +462,10 @@ class AgentModule:
             history=history,
             instruction=full_instruction,
         )
-        json_content = json.dumps(payload, ensure_ascii=False, indent=2, default=str)
-        if self._default_system_prompt.strip():
-            user_text = f"{self._default_system_prompt.strip()}\n\n{json_content}"
-        else:
-            user_text = json_content
+        # Same layout as the OpenAI path: history fenced as untrusted data,
+        # the /agent instruction separately after it.
+        user_text = compose_user_content(
+            system_instruction=self._default_system_prompt, payload=payload,
+        )
         agent = self._ctx.llm.agent("")
         return await self._ctx.llm.run(agent, user_text)

@@ -312,6 +312,7 @@ def test_image_descriptions_must_be_table(write_toml):
 
 def test_example_config_image_descriptions_match_defaults():
     """config.example.toml documents the real defaults."""
+    import dataclasses
     import tomllib
     from pathlib import Path
 
@@ -320,3 +321,8 @@ def test_example_config_image_descriptions_match_defaults():
     example = Path(__file__).parents[2] / "config.example.toml"
     raw = tomllib.loads(example.read_text(encoding="utf-8"))["image_descriptions"]
     assert ImageDescriptionConfig.from_dict(raw) == ImageDescriptionConfig()
+    # Opt-in, and every setting is listed in the example.
+    assert raw["enabled"] is False
+    documented = set(raw) | {"features"}
+    assert documented == {f.name for f in dataclasses.fields(ImageDescriptionConfig)}
+    assert set(raw["features"]) == set(ImageDescriptionConfig().features)

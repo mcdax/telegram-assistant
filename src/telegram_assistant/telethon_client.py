@@ -16,6 +16,7 @@ from telethon.tl.functions.messages import SaveDraftRequest
 from telethon.utils import get_display_name, get_peer_id
 
 from .events import Attachment, DraftUpdate, IncomingMessage, Message, MessageEdited, OutgoingMessage
+from .telegram_client import MediaChangedError
 
 log = logging.getLogger(__name__)
 
@@ -156,10 +157,24 @@ class TelethonTelegramClient:
         out.reverse()
         return out
 
-    async def download_media(self, message_id: int, chat_id: int, dest_dir: Path) -> Path:
-        messages = await self._client.get_messages(chat_id, ids=message_id)
+    async def download_media(
+        self,
+        message_id: int,
+        chat_id: int,
+        dest_dir: Path,
+        *,
+        expected: Attachment | None = None,
+        max_bytes: int | None = None,
+    ) -> Path:
+        message = await self._client.get_messages(chat_id, ids=message_id)
+        if expected is not None or max_bytes is not None:
+            # The message was fetched again: make sure it is still the file
+            # the caller saw before downloading anything.
+            check_media_unchanged(message, expected, max_bytes)
         dest_dir.mkdir(parents=True, exist_ok=True)
-        path = await self._client.download_media(messages, file=str(dest_dir) + "/")
+        path = await self._client.download_media(message, file=str(dest_dir) + "/")
+        if path is None:
+            raise MediaChangedError("message has no downloadable media")
         return Path(path)
 
     async def get_chat_name(self, chat_id: int) -> str | None:
@@ -212,7 +227,42 @@ async def _sender_identity(source) -> tuple[str, str | None]:
 
 
 _IMAGE_DOCUMENT_MIMES = frozenset({"image/jpeg", "image/png", "image/webp", "image/heic"})
-_MAX_IMAGE_DOCUMENT_BYTES = 8 * 1024 * 1024  # keep in step with image_descriptions.MAX_IMAGE_BYTES
+
+
+def _photo_size(photo) -> int | None:
+    """Bytes of the largest variant (the one Telethon downloads), if known."""
+    best = 0
+    for variant in getattr(photo, "sizes", None) or []:
+        size = getattr(variant, "size", None)
+        if size is None and getattr(variant, "sizes", None):      # PhotoSizeProgressive
+            size = max(variant.sizes)
+        if size is None and isinstance(getattr(variant, "bytes", None), bytes):  # cached/stripped
+            size = len(variant.bytes)
+        best = max(best, int(size or 0))
+    return best or None
+
+
+def check_media_unchanged(message, expected: Attachment | None, max_bytes: int | None) -> None:
+    """Raise ``MediaChangedError`` unless ``message`` (just fetched again)
+    still carries ``expected`` and is within ``max_bytes``.
+
+    Between reading the history and downloading, a message can be deleted or
+    its attachment replaced by an edit. Without this check the new file would
+    be downloaded, sent on and cached under the old file's id, and a size
+    limit checked on the old file would not apply to it.
+    """
+    if message is None:
+        raise MediaChangedError("message no longer exists")
+    _, current = _describe_media(message)
+    if current is None:
+        raise MediaChangedError("message has no media any more")
+    if expected is not None:
+        seen = (expected.type, expected.media_id, expected.image, expected.size)
+        now = (current.type, current.media_id, current.image, current.size)
+        if seen != now:
+            raise MediaChangedError("attachment was replaced")
+    if max_bytes is not None and current.size is not None and current.size > max_bytes:
+        raise MediaChangedError(f"media too large ({current.size} bytes)")
 
 
 def _describe_media(message) -> tuple[str, Attachment | None]:
@@ -230,12 +280,14 @@ def _describe_media(message) -> tuple[str, Attachment | None]:
     media_type = type(media).__name__
 
     if media_type == "MessageMediaPhoto":
-        photo_id = getattr(getattr(media, "photo", None), "id", None)
+        photo = getattr(media, "photo", None)
+        photo_id = getattr(photo, "id", None)
         return "photo", Attachment(
             type="photo", description="photo", url=None,
             media_id=f"photo:{photo_id}" if photo_id else None,
             # No photo object = expired/self-destructed: nothing to download.
             image=photo_id is not None,
+            size=_photo_size(photo),
         )
 
     if media_type == "MessageMediaDocument":
@@ -269,17 +321,15 @@ def _describe_media(message) -> tuple[str, Attachment | None]:
         doc_id = getattr(doc, "id", None)
         mime = getattr(doc, "mime_type", None) or ""
         size = int(getattr(doc, "size", 0) or 0)
-        # Pictures sent "as file". Size is checked here so a large file is
-        # never downloaded just to be rejected.
-        is_image = (
-            doc_id is not None
-            and mime in _IMAGE_DOCUMENT_MIMES
-            and 0 < size <= _MAX_IMAGE_DOCUMENT_BYTES
-        )
+        # Pictures sent "as file". The size travels along so the image
+        # describer can skip large files without downloading them
+        # ([image_descriptions] max_bytes).
+        is_image = doc_id is not None and mime in _IMAGE_DOCUMENT_MIMES and size > 0
         return "document", Attachment(
             "document", f"document: {filename}", None,
             media_id=f"doc:{doc_id}" if doc_id else None,
             image=is_image,
+            size=size or None,
         )
 
     if media_type == "MessageMediaWebPage":
