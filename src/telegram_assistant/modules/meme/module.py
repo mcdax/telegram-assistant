@@ -13,6 +13,11 @@ When the user types ``/meme [beschreibung]`` into a chat's draft:
      line count), rendered by memegen.link and downloaded. Bad JSON, a
      validation error, an HTTP 4xx or a non-image body triggers exactly
      one retry with the previous answer + error appended.
+     The prompt is built anew right before EVERY model call (first try,
+     retry, variant, correction) from the raw history, so the chat's
+     "Bildbeschreibungen" switch is honoured each time; once it is off, an
+     earlier answer that was written with descriptions in view is not sent
+     along again either (see ``MemeModule._ask_model``).
   4. A preview photo goes to the agent bot chat with inline buttons:
      "✅ Senden" (send from the user's account into the source chat),
      "🔁 Nochmal" (new variant) and "🎲 Anderes Template".
@@ -45,7 +50,11 @@ from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
 
 from telegram_assistant.events import DraftUpdate, Message
-from telegram_assistant.image_descriptions import describe_history
+from telegram_assistant.image_descriptions import (
+    added_descriptions,
+    describe_history,
+    descriptions_allowed,
+)
 from telegram_assistant.llm import LLMFactory
 from telegram_assistant.markers import Marker, MarkerMatch, MatchKind
 from telegram_assistant.module import ModuleContext
@@ -86,6 +95,8 @@ ACTION_OTHER = "t"
 BTN_SEND = "✅ Senden"
 BTN_AGAIN = "🔁 Nochmal"
 BTN_OTHER = "🎲 Anderes Template"
+# Not a button: a correction by replying to the preview.
+ACTION_REVISE = "r"
 
 _CAPTION_MAX = 1024
 
@@ -102,6 +113,32 @@ class PendingMeme:
     created: float
     preview_message_id: int | None = None
     corrections: tuple[str, ...] = ()
+    # The model wrote ``spec`` with image descriptions in view (directly or
+    # through an earlier answer it was shown). See MemeModule._ask_model.
+    saw_descriptions: bool = False
+
+
+@dataclass(frozen=True)
+class MemeRequest:
+    """Everything one generation needs to build its prompt — again for every
+    model call. ``history`` is raw (no image descriptions)."""
+    chat_id: int
+    chat_name: str
+    description: str
+    history: list[Message]
+    corrections: tuple[str, ...] = ()
+    # Variant / correction of an earlier meme:
+    action: str | None = None
+    previous: MemeSpec | None = None
+    previous_saw_descriptions: bool = False
+
+
+@dataclass(frozen=True)
+class FailedAnswer:
+    """A model answer that could not be used, for the retry prompt."""
+    text: str
+    error: str
+    saw_descriptions: bool
 
 
 SYSTEM_PROMPT = """\
@@ -225,17 +262,46 @@ def retry_suffix(previous: str, error: str) -> str:
     )
 
 
-def variation_hint(action: str, spec: MemeSpec) -> str:
+RETRY_SUFFIX_WITHHELD = (
+    "\n\nYour previous answer could not be used. "
+    "Reply again with ONLY a JSON object that follows the rules."
+)
+
+
+def _template_of(spec: MemeSpec) -> str:
+    return f'the template "{spec.template_id}"' if spec.kind == "template" else "a custom image"
+
+
+def variation_hint(action: str, spec: MemeSpec, *, withhold_texts: bool = False) -> str:
+    """Request for a variant (``ACTION_AGAIN`` / ``ACTION_OTHER``) or a
+    correction (``ACTION_REVISE``) of the meme ``spec``.
+
+    ``withhold_texts``: the previous answer was written with image
+    descriptions in view and the chat has been switched off since. Its texts
+    (and a custom image URL) may repeat a description, so only the template
+    id — a name from the public catalogue — is passed on."""
+    what = _template_of(spec)
     if action == ACTION_OTHER:
-        what = f'the template "{spec.template_id}"' if spec.kind == "template" else "a custom image"
+        hint = f"Use a DIFFERENT template than before — do not use {what} again."
+        return hint if withhold_texts else f"{hint} Previous answer: {spec.to_json()}"
+    if action == ACTION_REVISE:
+        if withhold_texts:
+            return (
+                "Revise the previous meme according to the user's corrections. Its texts "
+                f"are not available any more; it used {what}. Keep that template unless a "
+                "correction says otherwise and write the texts anew."
+            )
         return (
-            f"Use a DIFFERENT template than before — do not use {what} again. "
+            "Revise this previous meme according to the user's corrections. "
             f"Previous answer: {spec.to_json()}"
         )
-    return (
+    hint = (
         "Produce a DIFFERENT variant than the previous one (new wording / joke; "
-        f"the template may stay). Previous answer: {spec.to_json()}"
+        "the template may stay)."
     )
+    if withhold_texts:
+        return f"{hint} The previous one used {what}; its texts are not available any more."
+    return f"{hint} Previous answer: {spec.to_json()}"
 
 
 def preview_keyboard(meme_id: str) -> dict[str, Any]:
@@ -468,17 +534,16 @@ class MemeModule:
         description: str,
         *,
         history: list[Message] | None = None,
-        variation: str | None = None,
+        action: str | None = None,
+        previous: PendingMeme | None = None,
         corrections: tuple[str, ...] = (),
     ) -> bool:
+        """New meme, or — with ``action`` and ``previous`` — a variant /
+        correction of an earlier one."""
         assert self._ctx is not None
         try:
             if history is None:
                 history = await self._ctx.tg.fetch_history(chat_id, self._last_n)
-            # ``history`` stays raw (it is kept in PendingMeme for variants
-            # and corrections); descriptions are added for this call only, so
-            # the per-chat switch is honoured every time.
-            described = await describe_history(self._ctx, history, feature="meme")
             assert self._templates is not None
             templates, templates_text = await self._templates.get(self._ctx.http, self._ctx.log)
             chat_name = await self._chat_name(chat_id)
@@ -486,12 +551,17 @@ class MemeModule:
                 templates=templates_text, max_line_chars=self._max_line_chars,
                 instruction=self._instruction,
             )
-            prompt = build_prompt(
-                description=description, chat_id=chat_id, chat_title=chat_name,
-                history=described, variation=variation,
-                corrections=corrections,
+            # ``history`` stays raw (it is kept in PendingMeme for variants
+            # and corrections). The prompt itself is only built in
+            # _ask_model, right before each model call.
+            request = MemeRequest(
+                chat_id=chat_id, chat_name=chat_name, description=description,
+                history=history, corrections=corrections,
+                action=action if previous is not None else None,
+                previous=previous.spec if previous is not None else None,
+                previous_saw_descriptions=previous is not None and previous.saw_descriptions,
             )
-            spec, path = await self._produce(system, prompt, templates)
+            spec, path, saw_descriptions = await self._produce(system, request, templates)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 — report, never crash the bot
@@ -504,6 +574,7 @@ class MemeModule:
             description=description, history=history, spec=spec, path=path,
             created=time.monotonic(),
             corrections=corrections,
+            saw_descriptions=saw_descriptions,
         )
         self._prune()
         try:
@@ -519,13 +590,14 @@ class MemeModule:
         return True
 
     async def _produce(
-        self, system: str, prompt: str, templates: dict[str, Template],
-    ) -> tuple[MemeSpec, Path]:
+        self, system: str, request: MemeRequest, templates: dict[str, Template],
+    ) -> tuple[MemeSpec, Path, bool]:
         """Ask the model, validate, render, download; one retry on a
         retryable error (bad JSON, unknown template / wrong line count,
-        memegen 4xx, non-image)."""
+        memegen 4xx, non-image). Also returns whether the model saw image
+        descriptions for the answer that was used."""
         assert self._ctx is not None and self._tmp is not None
-        answer = await self._ask(system, prompt)
+        answer, saw_descriptions = await self._ask_model(system, request)
         for attempt in (1, 2):
             path = self._tmp / f"{secrets.token_hex(8)}.png"
             try:
@@ -534,17 +606,58 @@ class MemeModule:
                 url = build_url(spec, base=self._render_base)
                 self._ctx.log.info("/meme render %s", url)
                 await fetch_image(self._ctx.http, url, path, timeout_s=self._render_timeout_s)
-                return spec, path
+                return spec, path, saw_descriptions
             except MemeError as exc:
                 path.unlink(missing_ok=True)
                 if not exc.retryable or attempt == 2:
                     raise
                 self._ctx.log.info("/meme attempt %d failed (%s) — retrying", attempt, exc)
-                answer = await self._ask(system, prompt + retry_suffix(answer, str(exc)))
+                answer, saw_descriptions = await self._ask_model(
+                    system, request,
+                    failed=FailedAnswer(answer, str(exc), saw_descriptions),
+                )
             except BaseException:
                 path.unlink(missing_ok=True)
                 raise
         raise AssertionError("unreachable")
+
+    async def _ask_model(
+        self, system: str, request: MemeRequest, *, failed: FailedAnswer | None = None,
+    ) -> tuple[str, bool]:
+        """One model call. Returns (answer, the model saw image descriptions).
+
+        The prompt is built HERE, from the raw history and the switch as it is
+        now, and handed to the model without another await in between — a
+        prompt built earlier (before a lookup, before the first attempt) could
+        carry a description although the chat was switched off meanwhile.
+
+        Text the model wrote earlier with descriptions in view — the previous
+        meme of a variant / correction, the failed answer of a retry and its
+        error message, which may quote it — can repeat a description. It is
+        only sent along while descriptions are still allowed for this chat."""
+        assert self._ctx is not None
+        described = await describe_history(self._ctx, request.history, feature="meme")
+        # No await from here to the model call.
+        allowed = descriptions_allowed(self._ctx, request.chat_id, feature="meme")
+        saw_descriptions = added_descriptions(request.history, described)
+
+        variation = None
+        if request.previous is not None and request.action is not None:
+            withhold = request.previous_saw_descriptions and not allowed
+            variation = variation_hint(request.action, request.previous, withhold_texts=withhold)
+            saw_descriptions |= request.previous_saw_descriptions and not withhold
+        prompt = build_prompt(
+            description=request.description, chat_id=request.chat_id,
+            chat_title=request.chat_name, history=described, variation=variation,
+            corrections=request.corrections,
+        )
+        if failed is not None:
+            if failed.saw_descriptions and not allowed:
+                prompt += RETRY_SUFFIX_WITHHELD
+            else:
+                prompt += retry_suffix(failed.text, failed.error)
+                saw_descriptions |= failed.saw_descriptions
+        return await self._ask(system, prompt), saw_descriptions
 
     async def _ask(self, system: str, prompt: str) -> str:
         assert self._llm is not None
@@ -637,8 +750,7 @@ class MemeModule:
         success = await self._generate(
             pending.source_chat_id, pending.description, history=pending.history,
             corrections=(*pending.corrections, correction),
-            variation="Revise this previous meme according to the user's corrections. "
-                      f"Previous answer: {pending.spec.to_json()}",
+            action=ACTION_REVISE, previous=pending,
         )
         # Keep the old preview usable if generation or delivery fails.
         if success:
@@ -684,7 +796,7 @@ class MemeModule:
             pending.source_chat_id,
             self._generate(
                 pending.source_chat_id, pending.description, history=pending.history,
-                variation=variation_hint(action, pending.spec),
+                action=action, previous=pending,
                 corrections=pending.corrections,
             ),
         )

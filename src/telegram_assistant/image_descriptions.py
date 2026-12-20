@@ -21,7 +21,8 @@ Guarantees callers rely on:
     included); anything that fails keeps the old "photo" placeholder.
   * The event loop is never blocked: SQLite runs on one dedicated worker
     thread, and there is no other file I/O (images are downloaded into
-    memory).
+    memory). That thread is a daemon: a database call that hangs can delay
+    neither ``close()`` (bounded wait) nor the exit of the process.
   * Each image is described once: results are cached in a small SQLite file
     next to ``state.toml`` and concurrent requests share one job.
   * Work is bounded: at most ``concurrency`` jobs run and ``max_queue`` wait.
@@ -48,12 +49,13 @@ import asyncio
 import base64
 import logging
 import os
+import queue
 import re
 import sqlite3
+import threading
 import time
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import Future as _ThreadFuture
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -488,7 +490,7 @@ class DescriptionCache:
 class _DbCall:
     """One call queued for the database thread. A call nobody waits for any
     more is marked ``abandoned`` and skipped when the thread gets to it. (It
-    is not cancelled: a cancelled entry would stay in the executor's queue
+    is not cancelled: a cancelled entry would stay in the worker's queue
     uncounted, and the queue could grow behind a stuck database.)"""
     fn: Callable[..., Any]
     args: tuple[Any, ...]
@@ -496,6 +498,63 @@ class _DbCall:
 
     def run(self) -> Any:
         return None if self.abandoned else self.fn(*self.args)
+
+
+class _DbWorker:
+    """One DAEMON thread that runs queued calls in order.
+
+    Not a ``ThreadPoolExecutor``: its threads are joined when the interpreter
+    exits, so a call stuck in SQLite (locked file, dead network share) would
+    keep the whole process from terminating. A daemon thread is simply left
+    behind; SQLite's journal keeps a write that was cut off consistent.
+    The thread is started with the first call. ``submit`` and ``shutdown``
+    are only called from the event-loop thread."""
+
+    def __init__(self, name: str) -> None:
+        self._name = name
+        self._queue: queue.SimpleQueue[tuple[_ThreadFuture[Any], Callable[[], Any]] | None] = (
+            queue.SimpleQueue()
+        )
+        self._thread: threading.Thread | None = None
+        self._shut_down = False
+
+    def submit(self, fn: Callable[[], Any]) -> _ThreadFuture[Any]:
+        if self._shut_down:
+            raise RuntimeError("database worker is shut down")
+        future: _ThreadFuture[Any] = _ThreadFuture()
+        self._queue.put((future, fn))
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._work, name=self._name, daemon=True)
+            self._thread.start()
+        return future
+
+    def shutdown(self) -> None:
+        """Refuse new calls; the thread ends after what is already queued.
+        Never waits."""
+        if not self._shut_down:
+            self._shut_down = True
+            self._queue.put(None)
+
+    def backlog(self) -> int:
+        """Calls waiting for the thread (the one it is running not counted)."""
+        return self._queue.qsize()
+
+    def _work(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            future, fn = item
+            del item
+            if not future.set_running_or_notify_cancel():
+                continue
+            try:
+                result = fn()
+            except BaseException as exc:  # noqa: BLE001 — handed to the waiter
+                future.set_exception(exc)
+            else:
+                future.set_result(result)
+            del future, fn
 
 
 @dataclass(eq=False)
@@ -527,8 +586,9 @@ class ImageDescriber:
         self._cache = cache
         self._chat_enabled = chat_enabled or (lambda _chat_id: True)
         self._prompt = config.effective_prompt()
-        # One thread: serialises SQLite and keeps it off the event loop.
-        self._db_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="img-desc-db")
+        # One daemon thread: serialises SQLite, keeps it off the event loop
+        # and cannot hold up the exit of the process.
+        self._db_worker = _DbWorker("img-desc-db")
         # Calls handed to that thread and not finished yet (see _db_submit).
         # Reads map to the asyncio future their caller waits on.
         self._db_reads: dict[_ThreadFuture[Any], asyncio.Future[Any]] = {}
@@ -593,6 +653,16 @@ class ImageDescriber:
 
     def feature_enabled(self, feature: str) -> bool:
         return feature in self._cfg.features
+
+    def allowed(self, chat_id: int, *, feature: str | None = None) -> bool:
+        """May descriptions of ``chat_id`` go into a prompt of ``feature``
+        right now? Read fresh: service running, feature on, chat not
+        switched off."""
+        return (
+            not self._closed
+            and (feature is None or self.feature_enabled(feature))
+            and self._chat_enabled(chat_id)
+        )
 
     async def describe_history(
         self, history: Sequence[Message], *, feature: str | None = None
@@ -708,8 +778,8 @@ class ImageDescriber:
             waiter.cancel()
         self._db_reads.clear()
         try:
-            closing = self._db_pool.submit(self._cache.close)
-        except RuntimeError:  # pool already shut down (second close)
+            closing = self._db_worker.submit(self._cache.close)
+        except RuntimeError:  # worker already shut down (second close)
             closing = None
         if closing is not None:
             done, _ = await asyncio.wait(
@@ -720,7 +790,7 @@ class ImageDescriber:
                     "image description cache still busy after %.0fs; closing it in the background",
                     DB_CLOSE_TIMEOUT_S,
                 )
-        self._db_pool.shutdown(wait=False)
+        self._db_worker.shutdown()
 
     def chat_switched_off(self, chat_id: int) -> None:
         """Stop everything that is under way for ``chat_id`` (called by the
@@ -779,8 +849,8 @@ class ImageDescriber:
                 )
             return None
         try:
-            return self._db_pool.submit(call.run)
-        except RuntimeError:  # pool shut down
+            return self._db_worker.submit(call.run)
+        except RuntimeError:  # worker shut down
             return None
 
     async def _db_read(
@@ -936,6 +1006,9 @@ class ImageDescriber:
                     data=data, mime_type=mime, timeout_s=self._cfg.background_timeout_s,
                     prompt=self._prompt,
                 )
+                # The image is not needed any more: let go of it before the
+                # cache write below, which may wait for a slow database.
+                del data
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 — includes TimeoutError, download errors
@@ -1044,6 +1117,23 @@ async def describe_history(
     return await describer.describe_history(history, feature=feature)
 
 
+def descriptions_allowed(ctx: ModuleContext, chat_id: int, *, feature: str) -> bool:
+    """Current state of the switches for ``chat_id`` / ``feature`` (False
+    without the service). Modules ask this right before a model call to decide
+    whether text that an earlier call derived from descriptions (a previous
+    model answer, a clarification question) may be sent along again."""
+    describer = _describer(ctx)
+    return describer is not None and describer.allowed(chat_id, feature=feature)
+
+
+def added_descriptions(raw: Sequence[Message], described: Sequence[Message]) -> bool:
+    """Did ``describe_history`` put at least one description into
+    ``described``? (It replaces exactly the messages it describes.)"""
+    return len(raw) != len(described) or any(
+        a is not b for a, b in zip(raw, described, strict=True)
+    )
+
+
 def prewarm(ctx: ModuleContext, messages: Iterable[Message]) -> None:
     describer = _describer(ctx)
     if describer is not None:
@@ -1055,10 +1145,12 @@ __all__ = [
     "DescriptionCache",
     "ImageDescriber",
     "ImageDescriptionConfig",
+    "added_descriptions",
     "cache_key",
     "chat_enabled",
     "chat_toggle",
     "describe_history",
+    "descriptions_allowed",
     "gemini_describe",
     "prewarm",
     "resolve_cache_path",

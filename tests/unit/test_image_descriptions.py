@@ -4,6 +4,10 @@ import asyncio
 import base64
 import os
 import sqlite3
+import subprocess
+import sys
+import textwrap
+import threading
 import time
 from pathlib import Path
 
@@ -1118,8 +1122,8 @@ def _block_reads(describer, monkeypatch):
 
 
 def _pool_backlog(describer) -> int:
-    """Entries in the executor's queue (waiting for the worker thread)."""
-    return describer._db_pool._work_queue.qsize()
+    """Calls waiting for the database worker thread."""
+    return describer._db_worker.backlog()
 
 
 async def test_timed_out_cache_reads_do_not_pile_up(tmp_path, tg, http, monkeypatch):
@@ -1201,3 +1205,173 @@ async def test_close_does_not_wait_forever_for_a_stuck_database(tmp_path, tg, ht
     # The file is still closed once the worker is free again.
     await _until(lambda: describer._cache._closed)
     assert len(started) == 1
+
+
+# ---------- database worker thread ----------
+
+async def test_database_worker_is_a_daemon_thread(tmp_path, tg, http, monkeypatch):
+    fake_gemini.install(monkeypatch)
+    describer = make(tmp_path, tg, http, monkeypatch)
+    await describer.describe_history([make_photo_message(CHAT, "a", 1)])
+    workers = [t for t in threading.enumerate() if t.name == "img-desc-db"]
+    assert workers and all(t.daemon for t in workers)
+    thread = describer._db_worker._thread
+    await describer.close()
+    # Shut down: the thread ends by itself, new calls are refused.
+    thread.join(2)
+    assert not thread.is_alive()
+    with pytest.raises(RuntimeError):
+        describer._db_worker.submit(lambda: None)
+
+
+def test_database_worker_runs_in_order_and_passes_errors_on():
+    worker = idesc._DbWorker("test-db")
+    assert worker._thread is None            # started with the first call
+    seen: list[int] = []
+    ops = [worker.submit(lambda i=i: seen.append(i)) for i in range(20)]
+
+    def boom():
+        raise sqlite3.OperationalError("locked")
+
+    failing = worker.submit(boom)
+    after = worker.submit(lambda: "still running")
+    with pytest.raises(sqlite3.OperationalError):
+        failing.result(2)
+    assert after.result(2) == "still running"
+    assert all(op.done() for op in ops) and seen == list(range(20))
+    worker.shutdown()
+    worker.shutdown()                        # idempotent
+    worker._thread.join(2)
+    assert not worker._thread.is_alive()
+
+
+_STUCK_DB_SCRIPT = textwrap.dedent("""
+    import asyncio
+    import sys
+    import threading
+    from pathlib import Path
+
+    import aiohttp
+
+    from telegram_assistant import image_descriptions as idesc
+    from tests.fakes.telegram import FakeTelegramClient, make_photo_message
+
+    CLOSE = sys.argv[2] == "close"
+
+
+    async def main() -> None:
+        idesc.DB_CLOSE_TIMEOUT_S = 0.2
+        async with aiohttp.ClientSession() as http:
+            describer = idesc.ImageDescriber.create(
+                {"enabled": True}, tg=FakeTelegramClient(), http=http, data_dir=Path(sys.argv[1]),
+            )
+            assert describer is not None
+            await asyncio.sleep(0.1)         # startup maintenance is through
+            object.__setattr__(describer._cfg, "timeout_s", 0.2)
+            started = threading.Event()
+
+            def stuck(keys):
+                started.set()
+                threading.Event().wait()     # a database call that never returns
+
+            describer._cache.get_many = stuck
+            history = [make_photo_message(42, "a", 1)]
+            assert await describer.describe_history(history) == history
+            assert started.is_set()
+            if CLOSE:
+                await describer.close()
+        assert any(t.name == "img-desc-db" and t.is_alive() for t in threading.enumerate())
+        print("main done", flush=True)
+
+
+    asyncio.run(main())
+""")
+
+
+@pytest.mark.parametrize("mode", ["close", "no-close"])
+def test_process_exits_although_the_database_worker_is_stuck(tmp_path, mode):
+    """Real interpreter exit with a database call that never returns: the
+    worker thread must not be joined at exit (a ThreadPoolExecutor thread
+    would be, and the process would hang forever)."""
+    root = Path(__file__).resolve().parents[2]
+    env = dict(os.environ, GEMINI_API_KEY="test-key")
+    env["PYTHONPATH"] = os.pathsep.join([str(root / "src"), str(root)])
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", _STUCK_DB_SCRIPT, str(data_dir), mode],
+            cwd=root, env=env, capture_output=True, text=True, timeout=30, check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        pytest.fail(f"process did not exit with a stuck database worker: {exc.stdout!r} {exc.stderr!r}")
+    assert proc.returncode == 0, proc.stderr
+    assert "main done" in proc.stdout
+
+
+async def test_image_bytes_are_released_before_the_cache_write(tmp_path, tg, http, monkeypatch):
+    """While a finished job waits for a slow database, it no longer holds
+    the image."""
+    fake_gemini.install(monkeypatch)
+    describer = make(tmp_path, tg, http, monkeypatch)
+    await asyncio.sleep(0.05)                # startup maintenance is through
+    release, writing = threading.Event(), threading.Event()
+    real = describer._cache.put
+
+    def slow(*args):
+        writing.set()
+        release.wait(10)
+        real(*args)
+
+    monkeypatch.setattr(describer._cache, "put", slow)
+    try:
+        out = await describer.describe_history([make_photo_message(CHAT, "a", 1)])
+        assert descriptions(out) == ["Foto: Ein Hund auf einer Wiese."]
+        await _until(writing.is_set)
+        [job] = describer._jobs.values()
+        assert job.task is not None and not job.task.done()
+        held = job.task.get_coro().cr_frame.f_locals
+        assert "text" in held                # the right frame, still alive
+        assert "data" not in held
+        assert not any(isinstance(v, (bytes, bytearray)) for v in held.values())
+    finally:
+        release.set()
+    await _until(lambda: describer._jobs == {})
+    assert describer._cache.count() == 1
+    await describer.close()
+
+
+# ---------- switch state for modules ----------
+
+async def test_descriptions_allowed_and_added_descriptions(tmp_path, tg, http, monkeypatch):
+    fake_gemini.install(monkeypatch)
+    off: set[int] = set()
+    describer = make(
+        tmp_path, tg, http, monkeypatch,
+        features={"agent": False}, chat_enabled=lambda chat_id: chat_id not in off,
+    )
+
+    class Services:
+        def image_describer(self):
+            return describer
+
+    class Ctx:
+        services = Services()
+
+    class NoService:
+        services = None
+
+    assert idesc.descriptions_allowed(Ctx(), CHAT, feature="meme")
+    assert not idesc.descriptions_allowed(Ctx(), CHAT, feature="agent")
+    assert not idesc.descriptions_allowed(NoService(), CHAT, feature="meme")
+
+    raw = [make_message(CHAT, "a", "hi", message_id=1), make_photo_message(CHAT, "a", 2)]
+    described = await idesc.describe_history(Ctx(), raw, feature="meme")
+    assert idesc.added_descriptions(raw, described)
+    off.add(CHAT)
+    assert not idesc.descriptions_allowed(Ctx(), CHAT, feature="meme")
+    plain = await idesc.describe_history(Ctx(), raw, feature="meme")
+    assert plain == raw and not idesc.added_descriptions(raw, plain)
+    off.clear()
+    await describer.close()
+    assert not idesc.descriptions_allowed(Ctx(), CHAT, feature="meme")

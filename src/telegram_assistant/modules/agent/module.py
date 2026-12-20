@@ -28,13 +28,18 @@ from __future__ import annotations
 
 import asyncio
 import os
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
 import aiohttp
 
 from telegram_assistant.events import DraftUpdate, OutgoingMessage
-from telegram_assistant.image_descriptions import describe_history
+from telegram_assistant.image_descriptions import (
+    added_descriptions,
+    describe_history,
+    descriptions_allowed,
+)
 from telegram_assistant.markers import Marker, MarkerMatch, MatchKind
 from telegram_assistant.module import ModuleContext
 from telegram_assistant.modules.drafting.openai_drafter import (
@@ -93,6 +98,21 @@ def _is_clarification_answer(text: str) -> bool:
     return bool(stripped) and not stripped.startswith("/") and stripped not in MENU_BUTTON_TEXTS
 
 
+@dataclass(frozen=True)
+class ClarifyTurn:
+    """One clarification round: the model's question and the user's reply.
+    ``saw_descriptions``: the model wrote the question with image
+    descriptions in view (directly or through an earlier question it was
+    shown), so the question may repeat one."""
+
+    question: str
+    reply: str
+    saw_descriptions: bool
+
+
+QUESTION_WITHHELD = "[question no longer available]"
+
+
 @dataclass
 class AgentSession:
     """State for a single multi-turn agent clarification session."""
@@ -100,7 +120,7 @@ class AgentSession:
     source_chat_id: int
     history: list
     instruction: str
-    conversation: list[str] = field(default_factory=list)
+    conversation: list[ClarifyTurn] = field(default_factory=list)
     rounds: int = 0
     future: asyncio.Future[str] | None = None
     clarify_msg_id: int | None = None
@@ -298,12 +318,13 @@ class AgentModule:
 
         # Raw history. Image descriptions are added per model call in
         # _invoke_llm, so a clarification round after the chat's
-        # "Bildbeschreibungen" switch was turned off carries none.
+        # "Bildbeschreibungen" switch was turned off carries none — and no
+        # earlier question of the model that may repeat one.
         history = await self._ctx.tg.fetch_history(chat_id, self._last_n)
 
         # First LLM call
         try:
-            output = await self._invoke_llm(
+            output, saw_descriptions = await self._invoke_llm(
                 chat_id=chat_id,
                 history=history,
                 instruction=instruction,
@@ -353,18 +374,16 @@ class AgentModule:
 
             self._active.pop(self._target_chat_id, None)
 
-            # Feed the user's reply back to the LLM
-            session.conversation.append(f"CLARIFY: {question}")
-            session.conversation.append(f"USER: {user_reply}")
-
-            combined = self._build_multi_turn_instruction(
-                instruction, session.conversation
-            )
+            # Feed the user's reply back to the LLM. The follow-up
+            # instruction is put together in _invoke_llm, right before the
+            # call.
+            session.conversation.append(ClarifyTurn(question, user_reply, saw_descriptions))
             try:
-                output = await self._invoke_llm(
+                output, saw_descriptions = await self._invoke_llm(
                     chat_id=chat_id,
                     history=history,
-                    instruction=combined,
+                    instruction=instruction,
+                    conversation=session.conversation,
                 )
             except asyncio.CancelledError:
                 raise
@@ -387,11 +406,21 @@ class AgentModule:
             session.future.cancel()
 
     def _build_multi_turn_instruction(
-        self, original: str, conversation: list[str]
+        self,
+        original: str,
+        conversation: Sequence[ClarifyTurn],
+        *,
+        withhold_described: bool = False,
     ) -> str:
-        """Build the instruction text for follow-up LLM calls."""
+        """Build the instruction text for follow-up LLM calls.
+
+        ``withhold_described``: leave out the questions the model wrote with
+        image descriptions in view (the user's replies stay)."""
         parts = [f"Original instruction: {original}", "Conversation so far:"]
-        parts.extend(conversation)
+        for turn in conversation:
+            withheld = withhold_described and turn.saw_descriptions
+            parts.append(f"CLARIFY: {QUESTION_WITHHELD if withheld else turn.question}")
+            parts.append(f"USER: {turn.reply}")
         parts.append("Now respond with ANSWER: or CLARIFY:")
         return "\n".join(parts)
 
@@ -446,11 +475,33 @@ class AgentModule:
         chat_id: int,
         history: list,
         instruction: str,
-    ) -> str:
+        conversation: Sequence[ClarifyTurn] = (),
+    ) -> tuple[str, bool]:
+        """One model call. Returns (output, the model saw image descriptions).
+
+        ``history`` is raw and ``instruction`` the user's original one; the
+        whole prompt is built here, with the "Bildbeschreibungen" switch as
+        it is now and without another await before the request. After the
+        chat was switched off, the history carries no descriptions and
+        earlier clarification questions that were written with descriptions
+        in view are left out, since they may repeat one."""
         assert self._ctx is not None
-        # ``history`` is raw; describe it now (cache hits after the first
-        # call) so the per-chat switch is honoured on every call.
-        history = await describe_history(self._ctx, history, feature="agent")
+        raw = history
+        # Cache hits after the first call.
+        history = await describe_history(self._ctx, raw, feature="agent")
+        # No await from here to the model call.
+        allowed = descriptions_allowed(self._ctx, chat_id, feature="agent")
+        saw_descriptions = added_descriptions(raw, history) or (
+            allowed and any(turn.saw_descriptions for turn in conversation)
+        )
+        if conversation:
+            instruction = self._build_multi_turn_instruction(
+                instruction, conversation, withhold_described=not allowed,
+            )
+        return await self._call_llm(chat_id, history, instruction), saw_descriptions
+
+    async def _call_llm(self, chat_id: int, history: list, instruction: str) -> str:
+        assert self._ctx is not None
         # Inject the clarify protocol into the system prompt
         full_instruction = instruction + _CLARIFY_SYSTEM_SUFFIX
 

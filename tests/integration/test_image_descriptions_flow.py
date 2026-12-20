@@ -7,6 +7,7 @@ import asyncio
 import re
 import tomllib
 from pathlib import Path
+from typing import Self
 
 import aiohttp
 import pytest
@@ -20,7 +21,7 @@ from telegram_assistant.modules.settings_menu.module import SettingsMenuModule
 from tests.fakes import gemini as fake_gemini
 from tests.fakes.bot_api import OWNER, FakeBotApi, callback, owner_text, users_shared
 from tests.fakes.llm import RecordingLLM, ScriptedLLM
-from tests.fakes.prompts import fenced, fenced_json
+from tests.fakes.prompts import fenced, fenced_json, outside
 from tests.fakes.telegram import (
     JPEG_BYTES,
     FakeTelegramClient,
@@ -541,6 +542,297 @@ async def test_meme_variants_after_switch_off_have_no_description(
             assert "[attachment: photo]" in fenced(llm.calls[-1]) or '"photo"' in fenced(llm.calls[-1])
         assert len(llm.calls) == 5 and len(gemini.calls) == 1
         await app.stop()
+
+
+# ---------- switched off in the middle of a run / echoed by the model ----------
+
+ECHO = "Kassenzettel von Edeka"
+MEME_OK = '{"kind":"template","template_id":"drake","lines":["Montag","Freitag"]}'
+MEME_ECHO = '{"kind":"template","template_id":"drake","lines":["' + ECHO + '","23,40 €"]}'
+
+
+class _MemeRig:
+    """App with meme + settings_menu, fake bot chat and fake memegen."""
+
+    def __init__(self, tmp_path, tg, http, monkeypatch, llm, *, on_templates=None) -> None:
+        monkeypatch.setenv("AGENT_BOT_TOKEN", "123:abc")
+        self.api = FakeBotApi()
+        monkeypatch.setattr(SettingsMenuModule, "_api_override", lambda _h, _t: self.api)
+        monkeypatch.setattr(MemeModule, "_api_override", lambda _h, _t: self.api)
+        self.photos: list[dict] = []
+        self.texts: list[str] = []
+
+        async def fake_send_photo(http_, token, *, chat_id, photo, caption=None, reply_markup=None):
+            self.photos.append({"message_id": 900 + len(self.photos), "reply_markup": reply_markup})
+            return self.photos[-1]["message_id"]
+
+        async def fake_send_text(http_, token, *, chat_id, text, parse_mode=None):
+            self.texts.append(text)
+            return 1
+
+        import telegram_assistant.modules.meme.module as meme_module
+        monkeypatch.setattr(meme_module._bot_sender, "send_photo", fake_send_photo)
+        monkeypatch.setattr(meme_module._bot_sender, "send_text", fake_send_text)
+        if on_templates is not None:
+            real_fetch = meme_module.fetch_templates
+
+            async def fetch_templates(*args, **kwargs):
+                templates = await real_fetch(*args, **kwargs)
+                on_templates(self)
+                return templates
+
+            monkeypatch.setattr(meme_module, "fetch_templates", fetch_templates)
+        self.llm = llm
+        self.app = _app(tmp_path, tg, llm, http)
+        self._mock = aioresponses(passthrough_unmatched=False)
+        self.meme: MemeModule
+
+    async def __aenter__(self) -> Self:
+        m = self._mock.__enter__()
+        m.get("https://api.memegen.link/templates/", payload=[
+            {"id": "drake", "name": "Drake", "lines": 2, "example": {"text": ["no", "yes"]}}
+        ])
+        m.get(re.compile(r"^https://api\.memegen\.link/images/drake/.*$"),
+              body=b"\x89PNG\r\n\x1a\nfake", content_type="image/png", repeat=True)
+        await self.app.start({
+            "agent": {"enabled": False, "bot_token_env": "AGENT_BOT_TOKEN", "target_chat_id": OWNER},
+            "settings_menu": {"enabled": True},
+            "meme": {"enabled": True, "debounce_s": 0.01, "cooldown_s": 0, "markers": {}},
+        })
+        [self.meme] = [mod for mod in self.app._modules if isinstance(mod, MemeModule)]
+        return self
+
+    async def __aexit__(self, *exc) -> None:
+        await self.app.stop()
+        self._mock.__exit__(*exc)
+
+    def switch(self, on: bool) -> None:
+        """What the settings menu does."""
+        toggles = self.meme._ctx.services.toggles()
+        [toggle] = [t for t in toggles if t.module == "image_descriptions"]
+        toggle.set(CHAT, on)
+
+    def button(self, row: int, col: int) -> dict:
+        data = self.photos[-1]["reply_markup"]["inline_keyboard"][row][col]["callback_data"]
+        return callback(data, message_id=self.photos[-1]["message_id"])["callback_query"]
+
+    def correction(self, text: str) -> dict:
+        return {
+            "message_id": 800, "from": {"id": OWNER}, "chat": {"id": OWNER, "type": "private"},
+            "text": text,
+            "reply_to_message": {"message_id": self.photos[-1]["message_id"],
+                                 "reply_markup": self.photos[-1]["reply_markup"]},
+        }
+
+    async def new_meme(self) -> None:
+        before = len(self.photos)
+        await self.app.inject_draft_update(DraftUpdate(CHAT, "/meme"))
+        await _until(lambda: len(self.photos) == before + 1)
+
+    async def follow_up(self, trigger) -> None:
+        before = len(self.photos)
+        assert await trigger()
+        await _until(lambda: len(self.photos) == before + 1)
+
+
+class _SwitchingLLM(ScriptedLLM):
+    """ScriptedLLM that runs ``during[n]`` while model call n (0-based) is
+    under way, i.e. after that call's prompt was handed over."""
+
+    def __init__(self, *responses, during: dict[int, object]) -> None:
+        super().__init__(*responses)
+        self._during = during
+
+    async def run(self, agent, user_text: str) -> str:  # type: ignore[override]
+        index = len(self.calls)
+        result = await super().run(agent, user_text)
+        if index in self._during:
+            self._during[index]()
+        await asyncio.sleep(0)
+        return result
+
+
+@pytest.mark.parametrize("lookup", ["templates", "chat_name"])
+async def test_meme_switch_off_during_lookups_keeps_description_out_of_first_call(
+    tmp_path, tg, http, gemini, monkeypatch, lookup,
+):
+    """The chat is switched off while the template list / the chat name is
+    being fetched, i.e. after the generation started but before the model is
+    asked. The prompt is built right before the call, so it carries none."""
+    llm = ScriptedLLM(MEME_OK)
+    # Described earlier (cache is filled): only the switch can keep it out.
+    rig = _MemeRig(
+        tmp_path, tg, http, monkeypatch, llm,
+        on_templates=(lambda r: r.switch(False)) if lookup == "templates" else None,
+    )
+    async with rig:
+        describer = rig.app._image_describer
+        warm = await describer.describe_history(await tg.fetch_history(CHAT, 5))
+        assert warm[1].attachment.description == SHOWN
+        if lookup == "chat_name":
+            async def get_chat_name(chat_id):
+                rig.switch(False)
+                return "Alice"
+            monkeypatch.setattr(tg, "get_chat_name", get_chat_name)
+        await rig.new_meme()
+        assert len(llm.calls) == 1
+        assert DESCRIPTION not in llm.calls[0]
+        assert fenced_json(llm.calls[0])["messages"][1]["attachment"]["description"] == "photo"
+
+
+async def test_meme_retry_after_switch_off_sends_neither_description_nor_old_answer(
+    tmp_path, tg, http, gemini, monkeypatch,
+):
+    """The first answer is unusable and quotes the description; the chat is
+    switched off while that call runs. The retry is built anew: raw history,
+    and the failed answer (plus its error message) is not sent along."""
+    rig_box: list[_MemeRig] = []
+    llm = _SwitchingLLM(
+        f"Auf dem Bild: {DESCRIPTION} Dazu fällt mir nichts ein.", MEME_OK,
+        during={0: lambda: rig_box[0].switch(False)},
+    )
+    async with _MemeRig(tmp_path, tg, http, monkeypatch, llm) as rig:
+        rig_box.append(rig)
+        await rig.new_meme()
+        assert len(llm.calls) == 2
+        assert SHOWN in fenced(llm.calls[0])
+        retry = llm.calls[1]
+        assert DESCRIPTION not in retry and "previous_answer" not in retry
+        assert fenced_json(retry)["messages"][1]["attachment"]["description"] == "photo"
+        assert "could not be used" in outside(retry)[1]
+        # Written without descriptions in view: later variants may show it.
+        [pending] = rig.meme._memes.values()
+        assert pending.saw_descriptions is False
+
+
+async def test_meme_retry_while_switched_on_still_quotes_the_failed_answer(
+    tmp_path, tg, http, gemini, monkeypatch,
+):
+    llm = ScriptedLLM(f"Auf dem Bild: {DESCRIPTION}", MEME_OK)
+    async with _MemeRig(tmp_path, tg, http, monkeypatch, llm) as rig:
+        await rig.new_meme()
+        assert len(llm.calls) == 2
+        assert SHOWN in fenced(llm.calls[1])
+        assert f"<previous_answer>\nAuf dem Bild: {DESCRIPTION}\n</previous_answer>" in llm.calls[1]
+        [pending] = rig.meme._memes.values()
+        assert pending.saw_descriptions is True
+
+
+async def test_meme_follow_ups_after_switch_off_do_not_repeat_the_previous_answer(
+    tmp_path, tg, http, gemini, monkeypatch,
+):
+    """The model put words from the description onto the meme. After the chat
+    was switched off, "Nochmal", "Anderes Template" and a correction send
+    neither the description nor that earlier answer — only its template id."""
+    llm = ScriptedLLM(MEME_ECHO, MEME_ECHO, MEME_OK)
+    async with _MemeRig(tmp_path, tg, http, monkeypatch, llm) as rig:
+        await rig.new_meme()
+        # Still on: the variant gets description and previous answer.
+        await rig.follow_up(lambda: rig.meme.on_bot_callback(rig.button(1, 0)))
+        assert SHOWN in fenced(llm.calls[1]) and ECHO in outside(llm.calls[1])[0]
+
+        rig.switch(False)
+        await rig.follow_up(lambda: rig.meme.on_bot_callback(rig.button(1, 0)))     # Nochmal
+        again = llm.calls[2]
+        assert DESCRIPTION not in again and ECHO not in again and "23,40" not in again
+        assert "Previous answer" not in again and '"drake"' in outside(again)[0]
+
+        # That variant (MEME_OK) was written without descriptions in view, so
+        # it is passed on as before.
+        await rig.follow_up(lambda: rig.meme.on_bot_callback(rig.button(1, 1)))     # Anderes Template
+        assert "Previous answer" in llm.calls[3] and "Montag" in llm.calls[3]
+        assert DESCRIPTION not in llm.calls[3] and ECHO not in llm.calls[3]
+
+
+@pytest.mark.parametrize("follow_up", ["other", "correction"])
+async def test_meme_other_template_and_correction_after_switch_off(
+    tmp_path, tg, http, gemini, monkeypatch, follow_up,
+):
+    llm = ScriptedLLM(MEME_ECHO, MEME_OK)
+    async with _MemeRig(tmp_path, tg, http, monkeypatch, llm) as rig:
+        await rig.new_meme()
+        assert SHOWN in fenced(llm.calls[0])
+        rig.switch(False)
+        if follow_up == "other":
+            await rig.follow_up(lambda: rig.meme.on_bot_callback(rig.button(1, 1)))
+        else:
+            await rig.follow_up(lambda: rig.meme.on_bot_message(rig.correction("Text oben weg.")))
+        prompt = llm.calls[1]
+        assert DESCRIPTION not in prompt and ECHO not in prompt and "23,40" not in prompt
+        assert "Previous answer" not in prompt
+        request = outside(prompt)[0]
+        assert '"drake"' in request           # the template id may be named
+        if follow_up == "correction":
+            assert "Text oben weg." in request and "not available any more" in request
+        else:
+            assert "DIFFERENT template" in request
+        # Switched on again: nothing was lost, descriptions are back.
+        rig.switch(True)
+        await rig.follow_up(lambda: rig.meme.on_bot_callback(rig.button(1, 0)))
+        assert SHOWN in fenced(llm.calls[2]) and "Previous answer" in llm.calls[2]
+
+
+async def test_agent_clarification_after_switch_off_withholds_described_questions(
+    tmp_path, tg, http, gemini, monkeypatch,
+):
+    """The model's clarification question quotes the description. While the
+    chat is on it is repeated in the next round; after switching off it is
+    replaced by a placeholder (the user's replies stay)."""
+    monkeypatch.setenv("AGENT_BOT_TOKEN", "123:tok")
+    sent: list[str] = []
+
+    async def fake_send(http_, token, *, chat_id, text, parse_mode=None):
+        sent.append(text)
+        return 100 + len(sent)
+
+    import telegram_assistant.modules.agent.module as agent_module
+    monkeypatch.setattr(agent_module._bot_sender, "send_text", fake_send)
+    llm = ScriptedLLM(
+        f"CLARIFY: Meinst du den {ECHO}?", "CLARIFY: Mit Pfand?", "CLARIFY: Sicher?",
+        "ANSWER: 23,40 €",
+    )
+    app = _app(tmp_path, tg, llm, http)
+    await app.start({"agent": {
+        "enabled": True, "debounce_s": 0.01, "last_n": 5, "default_system_prompt": "",
+        "bot_token_env": "AGENT_BOT_TOKEN", "target_chat_id": 7777, "markers": {},
+    }})
+    await app.inject_draft_update(DraftUpdate(CHAT, "/agent wie viel?"))
+    [agent] = app._modules
+
+    async def reply(text: str, n: int) -> None:
+        await _until(lambda: len(sent) == n and bool(agent._active))
+        await app.inject_outgoing(OutgoingMessage(
+            make_message(123, "me", text, message_id=200 + n, outgoing=True)))
+
+    await reply("ja genau", 1)
+    await _until(lambda: len(llm.calls) == 2)
+    # Still on: question and description are both there.
+    assert f"CLARIFY: Meinst du den {ECHO}?" in llm.calls[1]
+    assert fenced_json(llm.calls[1])["messages"][1]["attachment"]["description"] == SHOWN
+
+    await _until(lambda: len(sent) == 2 and bool(agent._active))
+    app._image_state.set("enabled", str(CHAT), False)
+    await reply("ohne", 2)
+    await _until(lambda: len(llm.calls) == 3)
+    third = llm.calls[2]
+    assert DESCRIPTION not in third and ECHO not in third
+    assert fenced_json(third)["messages"][1]["attachment"]["description"] == "photo"
+    instruction = outside(third)[1]
+    # Both earlier questions were written with the description in view.
+    assert instruction.count(f"CLARIFY: {agent_module.QUESTION_WITHHELD}") == 2
+    assert "Mit Pfand?" not in instruction
+    assert "USER: ja genau" in instruction and "USER: ohne" in instruction
+    assert "Original instruction: wie viel?" in instruction
+
+    # Round three's question ("Sicher?") was written without descriptions in
+    # view: it is passed on, the two older ones stay withheld.
+    await reply("ja", 3)
+    await _until(lambda: len(sent) == 4)
+    fourth = outside(llm.calls[3])[1]
+    assert "CLARIFY: Sicher?" in fourth and ECHO not in llm.calls[3]
+    assert fourth.count(f"CLARIFY: {agent_module.QUESTION_WITHHELD}") == 2
+    assert sent[-1] == "23,40 €"
+    await app.stop()
 
 
 async def test_switching_off_in_the_menu_stops_the_running_description(
